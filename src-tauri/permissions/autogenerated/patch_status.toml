@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-patch-status"
+description = "Enables the patch_status command without any pre-configured scope."
+commands.allow = ["patch_status"]
+
+[[permission]]
+identifier = "deny-patch-status"
+description = "Denies the patch_status command without any pre-configured scope."
+commands.deny = ["patch_status"]

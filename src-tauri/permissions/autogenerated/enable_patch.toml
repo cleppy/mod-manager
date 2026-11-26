@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-enable-patch"
+description = "Enables the enable_patch command without any pre-configured scope."
+commands.allow = ["enable_patch"]
+
+[[permission]]
+identifier = "deny-enable-patch"
+description = "Denies the enable_patch command without any pre-configured scope."
+commands.deny = ["enable_patch"]

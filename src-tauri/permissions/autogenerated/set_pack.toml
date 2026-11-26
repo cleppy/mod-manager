@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-pack"
+description = "Enables the set_pack command without any pre-configured scope."
+commands.allow = ["set_pack"]
+
+[[permission]]
+identifier = "deny-set-pack"
+description = "Denies the set_pack command without any pre-configured scope."
+commands.deny = ["set_pack"]

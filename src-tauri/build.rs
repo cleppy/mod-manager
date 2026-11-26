@@ -1,0 +1,37 @@
+fn main() {
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "list_mods",
+            "set_enabled",
+            "reorder",
+            "remove_mod",
+            "incoming",
+            "confirm_install",
+            "skip_incoming",
+            "patch_status",
+            "enable_patch",
+            "disable_patch",
+            "launch_game",
+            "get_settings",
+            "set_game_dir",
+            "add_game",
+            "select_game",
+            "remove_game",
+            "save_custom_game",
+            "set_downloads_dir",
+            "set_api_key",
+            "handle_nxm",
+            "game_dirs",
+            "open_update",
+            "api_key_stored",
+            "download_link_notice",
+            "confirm_download_link",
+            "auto_find_game",
+            "set_pack",
+            "export_pack",
+            "import_pack",
+            "set_theme",
+        ]),
+    ))
+    .expect("failed to run tauri-build");
+}

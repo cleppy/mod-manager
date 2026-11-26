@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-incoming"
+description = "Enables the incoming command without any pre-configured scope."
+commands.allow = ["incoming"]
+
+[[permission]]
+identifier = "deny-incoming"
+description = "Denies the incoming command without any pre-configured scope."
+commands.deny = ["incoming"]

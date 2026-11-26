@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-confirm-download-link"
+description = "Enables the confirm_download_link command without any pre-configured scope."
+commands.allow = ["confirm_download_link"]
+
+[[permission]]
+identifier = "deny-confirm-download-link"
+description = "Denies the confirm_download_link command without any pre-configured scope."
+commands.deny = ["confirm_download_link"]

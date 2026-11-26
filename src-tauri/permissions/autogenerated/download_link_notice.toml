@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-download-link-notice"
+description = "Enables the download_link_notice command without any pre-configured scope."
+commands.allow = ["download_link_notice"]
+
+[[permission]]
+identifier = "deny-download-link-notice"
+description = "Denies the download_link_notice command without any pre-configured scope."
+commands.deny = ["download_link_notice"]

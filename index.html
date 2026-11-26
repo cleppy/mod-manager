@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Mod Manager</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <canvas id="ascii-bg-canvas" class="ascii-bg-canvas" aria-hidden="true" hidden></canvas>
+    <div id="startup-screen" role="status" aria-live="polite">
+      <div class="startup-inner">
+        <span class="startup-mark" aria-hidden="true">M</span>
+        <p class="startup-title">Mod Manager</p>
+        <p class="startup-copy">Loading your game library…</p>
+        <span class="startup-track" aria-hidden="true"><i></i></span>
+      </div>
+    </div>
+
+    <main id="app" class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">M</span>
+          <div class="brand-copy">
+            <p class="brand-name">Mod Manager</p>
+            <p class="brand-caption">Tauri Desktop Loadout</p>
+          </div>
+        </div>
+
+        <div class="rail-section rail-games">
+          <div class="rail-head">
+            <p class="rail-label">Your games</p>
+            <button type="button" id="quick-add-game" class="rail-icon-btn" title="Add a game" aria-label="Add a game">＋</button>
+          </div>
+          <div class="rail-track-wrap">
+            <span id="game-rail-pill" class="rail-pill" aria-hidden="true" hidden></span>
+            <nav id="game-tabs" class="game-tabs" aria-label="Games"></nav>
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <p class="rail-label">Workspace</p>
+          <div class="rail-track-wrap">
+            <span id="nav-rail-pill" class="rail-pill nav-pill" aria-hidden="true"></span>
+            <nav class="places" aria-label="Places">
+              <button type="button" class="place" data-place="home" aria-pressed="true">
+                <span class="place-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="none"><rect x="2" y="2.5" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="2.5" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4"/><rect x="2" y="9.5" width="5" height="4" rx="1.2" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="9.5" width="5" height="4" rx="1.2" stroke="currentColor" stroke-width="1.4"/></svg>
+                </span>
+                <span class="place-label">Mods</span>
+                <span id="incoming-badge" class="nav-badge" hidden>0</span>
+              </button>
+              <button type="button" class="place" data-place="settings" aria-pressed="false">
+                <span class="place-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="none"><path d="M8 10.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z" stroke="currentColor" stroke-width="1.4"/><path d="M13.2 8a5.2 5.2 0 0 0-.08-.88l1.24-.97-1.2-2.08-1.48.58a5.2 5.2 0 0 0-1.52-.88L9.92 2.2H7.52l-.24 1.57a5.2 5.2 0 0 0-1.52.88l-1.48-.58-1.2 2.08 1.24.97a5.3 5.3 0 0 0 0 1.76l-1.24.97 1.2 2.08 1.48-.58c.46.36.97.66 1.52.88l.24 1.57h2.4l.24-1.57c.55-.22 1.06-.52 1.52-.88l1.48.58 1.2-2.08-1.24-.97c.05-.29.08-.58.08-.88Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>
+                </span>
+                <span class="place-label">Settings</span>
+              </button>
+            </nav>
+          </div>
+        </div>
+
+        <div class="rail-bottom">
+          <p class="rail-foot-title">Clean Loadout Engine</p>
+          <p class="quiet">Safe staging · Zero file clutter</p>
+        </div>
+      </aside>
+
+      <div class="workspace">
+        <header class="launch">
+          <div class="launch-backdrop" aria-hidden="true">
+            <img id="game-photo" class="launch-photo" alt="" />
+            <canvas id="ascii-hero-canvas" class="ascii-hero-canvas" hidden></canvas>
+            <div class="launch-scrim"></div>
+          </div>
+
+          <div class="launch-copy">
+            <div class="kicker-row">
+              <span class="game-kicker">Active Profile</span>
+              <span id="game-format-badge" class="format-chip">Lua Mods</span>
+              <span id="ascii-telemetry" class="ascii-telemetry" hidden></span>
+            </div>
+            <h1 id="game-title">Darktide</h1>
+
+            <div class="status-strip">
+              <span id="stats-pill" class="status-pill">
+                <i class="dot dot-green" aria-hidden="true"></i>
+                <span id="stats-text">0 enabled</span>
+              </span>
+              <span id="patch-pill" class="status-pill">
+                <i id="patch-dot" class="dot" aria-hidden="true"></i>
+                <span id="patch-word" aria-live="polite">Patch: unknown</span>
+              </span>
+              <span id="deps-pill" class="status-pill is-warn" hidden>
+                <i class="dot dot-warn" aria-hidden="true"></i>
+                <span id="deps-text">Missing deps</span>
+              </span>
+            </div>
+
+            <p id="game-current" class="path"></p>
+
+            <div class="find-row">
+              <button type="button" id="auto-find" class="ghost-btn">Auto find</button>
+              <button type="button" id="manual-find" class="ghost-btn">Folder</button>
+              <button type="button" id="enable-patch" class="ghost-btn">Enable patch</button>
+            </div>
+            <p id="find-fault" class="fault" role="alert"></p>
+            <p id="mast-fault" class="fault" role="alert"></p>
+          </div>
+
+          <div class="launch-cta">
+            <button type="button" id="launch-game" class="play">
+              <svg class="play-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.8a.9.9 0 0 1 1.37-.77l7.6 4.7a.9.9 0 0 1 0 1.54l-7.6 4.7a.9.9 0 0 1-1.37-.77V2.8Z"/></svg>
+              <span>Play</span>
+            </button>
+          </div>
+        </header>
+
+        <div id="notice" class="band band-accent" hidden>
+          <div class="band-body">
+            <strong>Nexus Link Handoff</strong>
+            <p id="notice-text"></p>
+          </div>
+          <button type="button" id="notice-confirm" class="primary">Use this app</button>
+        </div>
+
+        <div id="game-choice" class="band" hidden>
+          <p class="band-title">Multiple game installations detected — choose one:</p>
+          <div id="game-choice-list"></div>
+          <p id="choice-fault" class="fault" role="alert"></p>
+        </div>
+
+        <section id="place-home" class="view-panel is-active" data-place-panel="home">
+          <div class="board">
+            <div class="mods-col">
+              <div id="framework-missing" class="band band-warn" hidden>
+                <div class="band-body">
+                  <strong>Darktide Mod Framework (dmf) is missing</strong>
+                  <p>Install the framework first so mods can load properly.</p>
+                </div>
+              </div>
+
+              <div id="mods-need-folder" class="empty-state onboarding-card" hidden>
+                <span class="empty-mark" aria-hidden="true">⌖</span>
+                <div class="empty-copy">
+                  <h2>Select your game folder</h2>
+                  <p>Auto-detect from Steam or choose your installation directory manually.</p>
+                  <div class="row-actions">
+                    <button type="button" id="onboard-auto" class="primary">Auto find in Steam</button>
+                    <button type="button" id="onboard-browse" class="ghost-btn">Browse folder…</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="toolbar">
+                <div class="search-box">
+                  <svg class="search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.6" stroke="currentColor" stroke-width="1.4"/><path d="m10.5 10.5 3.1 3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                  <input id="mod-search" type="search" placeholder="Filter mods…" autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="filter-tabs" role="tablist" aria-label="Filter mods">
+                  <button type="button" class="filter-tab is-active" data-filter="all">All</button>
+                  <button type="button" class="filter-tab" data-filter="enabled">Enabled</button>
+                  <button type="button" class="filter-tab" data-filter="disabled">Disabled</button>
+                  <button type="button" class="filter-tab" data-filter="pack">In Pack</button>
+                </div>
+              </div>
+
+              <div class="pack-bar">
+                <div class="pack-summary">
+                  <span id="pack-count" class="pack-badge">Pack</span>
+                  <button type="button" id="pack-select-enabled" class="subtle-btn" title="Add all enabled mods to pack">Select enabled</button>
+                  <button type="button" id="pack-clear" class="subtle-btn" hidden>Clear</button>
+                </div>
+                <div class="pack-actions">
+                  <button type="button" id="share-pack" class="ghost-btn">Export Pack ZIP</button>
+                  <button type="button" id="import-pack" class="primary">Import Pack ZIP</button>
+                </div>
+                <p id="pack-state" class="quiet pack-note" role="status"></p>
+                <p id="pack-fault" class="fault pack-note" role="alert"></p>
+              </div>
+
+              <p id="mods-fault" class="fault" role="alert"></p>
+              <div id="mods-loading" class="loading-rows" role="status">
+                <div class="skeleton-row"></div>
+                <div class="skeleton-row"></div>
+                <div class="skeleton-row"></div>
+              </div>
+
+              <div id="mods-empty" class="empty-state" hidden>
+                <span class="empty-mark" aria-hidden="true">＋</span>
+                <div class="empty-copy">
+                  <h2 id="mods-empty-title">No mods installed yet</h2>
+                  <p id="mods-empty-copy">Download a mod from Nexus or import a shared pack ZIP to get started.</p>
+                </div>
+              </div>
+
+              <ol id="mod-list" class="cards"></ol>
+            </div>
+
+            <aside class="incoming-col">
+              <div class="incoming-head">
+                <div>
+                  <h2>Incoming</h2>
+                  <p class="quiet">Downloads &amp; shared mod packs ready for 1-click install.</p>
+                </div>
+                <button type="button" id="refresh-incoming" class="rail-icon-btn" title="Rescan downloads" aria-label="Rescan downloads">↻</button>
+              </div>
+
+              <p id="incoming-loading" class="quiet">Checking recent downloads…</p>
+              <ul id="nxm-transfers" class="manifest nxm-transfers" hidden></ul>
+              <p id="incoming-unset" class="quiet" hidden>No downloads folder set.</p>
+              <div id="incoming-empty" class="incoming-placeholder" hidden>
+                <p>Queue is clear</p>
+                <span>New `.zip` or `.7z` archives in Downloads appear here automatically.</span>
+              </div>
+              <p id="incoming-fault" class="fault" role="alert"></p>
+              <ul id="incoming-rows" class="manifest"></ul>
+
+              <details id="unrecognized" class="unrecognized-box" hidden>
+                <summary>
+                  <span>Unrecognized archives</span>
+                  <span id="unrecognized-count" class="mini-count">0</span>
+                </summary>
+                <ul id="unrecognized-rows" class="manifest"></ul>
+              </details>
+            </aside>
+          </div>
+        </section>
+
+        <section id="place-settings" class="view-panel" data-place-panel="settings" hidden>
+          <header class="settings-heading">
+            <div>
+              <h2>Settings &amp; Game Profiles</h2>
+              <p>Manage game directories, custom game adapters, downloads, and Nexus integration.</p>
+            </div>
+          </header>
+
+          <div class="settings-grid">
+            <div id="theme-card" class="setting-card theme-setting-card">
+              <div class="card-head">
+                <div>
+                  <h3>Interface Theme</h3>
+                  <p class="quiet">Switch between clean Obsidian desktop chrome and the kinetic 3D Astral ASCII theme.</p>
+                </div>
+                <span id="theme-active-chip" class="status-chip">Obsidian</span>
+              </div>
+              <div class="theme-choices" role="radiogroup" aria-label="Interface theme">
+                <button type="button" class="theme-option is-active" data-theme-choice="default" role="radio" aria-checked="true">
+                  <span class="theme-preview preview-obsidian" aria-hidden="true">
+                    <i></i><i></i>
+                  </span>
+                  <span class="theme-meta">
+                    <strong>Obsidian Clean</strong>
+                    <span>Sleek layered dark desktop UI</span>
+                  </span>
+                </button>
+                <button type="button" class="theme-option" data-theme-choice="ascii" role="radio" aria-checked="false">
+                  <span class="theme-preview preview-ascii" aria-hidden="true">[☼::◎]</span>
+                  <span class="theme-meta">
+                    <strong>Astral Orrery · ASCII</strong>
+                    <span>3D rotating ASCII gyroscope &amp; interactive sonar waves</span>
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <form id="game-form" class="setting-card">
+              <div class="card-head">
+                <div>
+                  <h3>Active Game Directory</h3>
+                  <p class="quiet">Installation path for the currently selected game profile.</p>
+                </div>
+                <button type="button" id="remove-active-game" class="danger-ghost" hidden>Remove profile</button>
+              </div>
+              <p id="game-saved" class="path-box"></p>
+              <p id="game-hint" class="quiet"></p>
+              <div class="input-row">
+                <input id="game-path" type="text" placeholder="Select or paste game directory…" autocomplete="off" spellcheck="false" />
+                <button type="button" id="choose-game-folder" class="ghost-btn">Browse</button>
+              </div>
+              <div class="row-actions">
+                <button type="submit" class="primary">Save folder</button>
+              </div>
+              <p id="game-fault" class="fault" role="alert"></p>
+            </form>
+
+            <div id="add-game-card" class="setting-card">
+              <div class="card-head">
+                <div>
+                  <h3>Add Game Profile</h3>
+                  <p class="quiet">Add a built-in game preset or configure a custom game adapter.</p>
+                </div>
+                <div class="mode-switch" role="tablist" aria-label="Game profile type">
+                  <button type="button" class="mode-btn is-active" data-add-mode="preset">Built-in</button>
+                  <button type="button" class="mode-btn" data-add-mode="custom">Custom Game</button>
+                </div>
+              </div>
+
+              <form id="add-game-form" class="subform">
+                <label class="field-label" for="add-game-id">Preset</label>
+                <select id="add-game-id">
+                  <option value="ready_or_not">Ready or Not (Unreal .pak)</option>
+                  <option value="darktide">Warhammer 40,000: Darktide (Lua + Load Order)</option>
+                </select>
+                <label class="field-label" for="add-game-path">Game folder</label>
+                <div class="input-row">
+                  <input id="add-game-path" type="text" placeholder="Game root folder…" autocomplete="off" spellcheck="false" />
+                  <button type="button" id="choose-add-game-folder" class="ghost-btn">Browse</button>
+                </div>
+                <div class="row-actions">
+                  <button type="button" id="find-new-game" class="ghost-btn">Auto find in Steam</button>
+                  <button type="submit" class="primary">Add preset game</button>
+                </div>
+                <p id="add-game-fault" class="fault" role="alert"></p>
+              </form>
+
+              <form id="custom-game-form" class="subform" hidden>
+                <div class="two-col-fields">
+                  <div>
+                    <label class="field-label" for="custom-title">Game title</label>
+                    <input id="custom-title" type="text" placeholder="e.g. S.T.A.L.K.E.R. 2 or Valheim" autocomplete="off" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="custom-format">Mod format</label>
+                    <select id="custom-format">
+                      <option value="folder_mods">Subfolder Mods (BepInEx / UE4SS / Mods)</option>
+                      <option value="unreal_pak">Unreal Engine (.pak files)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <label class="field-label" for="custom-path">Game root folder</label>
+                <div class="input-row">
+                  <input id="custom-path" type="text" placeholder="Select the game's installation root…" autocomplete="off" spellcheck="false" />
+                  <button type="button" id="choose-custom-folder" class="ghost-btn">Browse</button>
+                </div>
+
+                <label class="field-label" for="custom-mods-dir">Relative mods subfolder</label>
+                <input id="custom-mods-dir" type="text" value="mods" placeholder="e.g. mods, BepInEx/plugins, or Content/Paks/~mods" autocomplete="off" spellcheck="false" />
+
+                <details class="advanced-adapter">
+                  <summary>Optional Steam &amp; Nexus integration</summary>
+                  <div class="two-col-fields">
+                    <div>
+                      <label class="field-label" for="custom-steam-id">Steam App ID</label>
+                      <input id="custom-steam-id" type="number" min="1" placeholder="e.g. 1643320" autocomplete="off" />
+                    </div>
+                    <div>
+                      <label class="field-label" for="custom-nexus-domain">Nexus domain slug</label>
+                      <input id="custom-nexus-domain" type="text" placeholder="e.g. stalker2heartofchornobyl" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <div>
+                      <label class="field-label" for="custom-steam-dir">Steam common folder name</label>
+                      <input id="custom-steam-dir" type="text" placeholder="Folder inside steamapps/common" autocomplete="off" />
+                    </div>
+                    <div>
+                      <label class="field-label" for="custom-exe">Game executable</label>
+                      <input id="custom-exe" type="text" placeholder="e.g. Game-Win64-Shipping.exe" autocomplete="off" spellcheck="false" />
+                    </div>
+                  </div>
+                </details>
+
+                <div class="row-actions">
+                  <button type="submit" class="primary">Save custom game</button>
+                </div>
+                <p id="custom-game-fault" class="fault" role="alert"></p>
+              </form>
+            </div>
+
+            <form id="downloads-form" class="setting-card">
+              <div class="card-head">
+                <div>
+                  <h3>Watched Downloads Folder</h3>
+                  <p class="quiet">Recent `.zip` and `.7z` files here appear in Incoming automatically.</p>
+                </div>
+              </div>
+              <p id="downloads-current" class="path-box"></p>
+              <div class="input-row">
+                <input id="downloads-path" type="text" placeholder="Select downloads directory…" autocomplete="off" spellcheck="false" />
+                <button type="button" id="choose-downloads-folder" class="ghost-btn">Browse</button>
+              </div>
+              <div class="row-actions">
+                <button type="submit" class="primary">Save downloads folder</button>
+              </div>
+              <p id="downloads-fault" class="fault" role="alert"></p>
+            </form>
+
+            <form id="key-form" class="setting-card">
+              <div class="card-head">
+                <div>
+                  <h3>Nexus Mods Account</h3>
+                  <p class="quiet">Stored securely in your OS keyring for `nxm://` links and update checks.</p>
+                </div>
+                <span id="key-state" class="status-chip">Checking…</span>
+              </div>
+              <input
+                id="api-key"
+                type="password"
+                placeholder="Paste personal Nexus API key…"
+                autocomplete="off"
+                spellcheck="false"
+                aria-describedby="key-link"
+              />
+              <div class="row-actions spread">
+                <a
+                  id="key-link"
+                  class="accent-link"
+                  href="https://www.nexusmods.com/users/myaccount?tab=api%20access"
+                  rel="noreferrer"
+                >Get API key on Nexus Mods ↗</a>
+                <button type="submit" class="primary">Save API key</button>
+              </div>
+              <p id="key-fault" class="fault" role="alert"></p>
+
+              <div class="divider-row">
+                <div>
+                  <p class="sub-title">Nexus `nxm://` Link Handler</p>
+                  <p id="link-state" class="quiet"></p>
+                </div>
+              </div>
+              <p id="link-fault" class="fault" role="alert"></p>
+            </form>
+          </div>
+
+          <div id="patch-settings-block" class="setting-card patch-card">
+            <div>
+              <h3>Darktide Bundle Mod Patch</h3>
+              <p class="quiet">Restore unpatched Darktide bundle files if verifying integrity or troubleshooting.</p>
+              <p id="disable-fault" class="fault" role="alert"></p>
+            </div>
+            <div class="row-actions">
+              <button type="button" id="disable-patch" class="ghost-btn">Disable mod patch</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+  </body>
+</html>
