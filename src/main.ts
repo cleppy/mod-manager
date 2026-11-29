@@ -1794,8 +1794,12 @@ function bind() {
     syncRailPill(".places", "#nav-rail-pill");
   });
 
+  let lastFocusRefresh = 0;
   window.addEventListener("focus", () => {
     if (writing || dragging) return;
+    const now = performance.now();
+    if (now - lastFocusRefresh < 4000) return;
+    lastFocusRefresh = now;
     void refreshLists();
   });
 }

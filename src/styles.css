@@ -664,12 +664,11 @@ button:disabled {
 .format-chip {
   padding: 2px 8px;
   border-radius: 99px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(15, 18, 24, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(15, 18, 24, 0.88);
   color: var(--text-secondary);
   font-size: 10.5px;
   font-weight: 640;
-  backdrop-filter: blur(8px);
 }
 
 .launch h1 {
@@ -702,9 +701,8 @@ button:disabled {
   height: 27px;
   padding: 0 11px;
   border-radius: 99px;
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  background: rgba(17, 20, 27, 0.75);
-  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(17, 20, 27, 0.9);
   color: var(--text);
   font-size: 12px;
   font-weight: 620;
@@ -859,8 +857,7 @@ button:disabled {
 }
 
 .find-row .ghost-btn {
-  background: rgba(17, 20, 27, 0.72);
-  backdrop-filter: blur(8px);
+  background: rgba(17, 20, 27, 0.88);
 }
 
 .subtle-btn {
@@ -2234,7 +2231,7 @@ button:disabled {
 
 :root[data-theme="ascii"] .sidebar {
   border-right: 1px dashed rgba(94, 234, 212, 0.28);
-  backdrop-filter: blur(8px);
+  background: rgba(5, 7, 12, 0.94);
 }
 
 :root[data-theme="ascii"] .brand-mark,
@@ -2311,7 +2308,7 @@ button:disabled {
 
 :root[data-theme="ascii"] .card {
   border-style: solid;
-  backdrop-filter: blur(5px);
+  background: rgba(9, 13, 21, 0.94);
 }
 
 :root[data-theme="ascii"] .card:hover .name-text::before {
@@ -2385,8 +2382,7 @@ button:disabled {
   padding: 11px 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-strong);
-  background: rgba(24, 29, 40, 0.94);
-  backdrop-filter: blur(12px);
+  background: rgba(24, 29, 40, 0.97);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   color: var(--text);
   font-size: 12.5px;

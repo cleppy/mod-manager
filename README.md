@@ -5,14 +5,14 @@ A lightweight desktop game mod manager for Windows and Linux to install, toggle,
 ## Installation
 
 ### Windows
-1. Download `mod-manager_0.1.3_x64-setup.exe` (or `mod-manager_0.1.3_x64_en-US.msi`) from [**Releases**](https://github.com/cleppy/mod-manager/releases).
+1. Download `mod-manager_0.1.4_x64-setup.exe` (or `mod-manager_0.1.4_x64_en-US.msi`) from [**Releases**](https://github.com/cleppy/mod-manager/releases).
 2. Run the installer and launch **Mod Manager**.
 
 ### Linux (x86_64)
 
 #### Option A: Ubuntu / Debian (`.deb` — installs WebKitGTK automatically)
 ```bash
-sudo apt install ./mod-manager_0.1.3_amd64.deb
+sudo apt install ./mod-manager_0.1.4_amd64.deb
 mod-manager
 ```
 

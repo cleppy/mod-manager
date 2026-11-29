@@ -99,10 +99,16 @@ function bindInteractions() {
   );
 }
 
+const IS_LINUX = /linux/i.test(navigator.userAgent || navigator.platform || "");
+
+function canvasDpr(): number {
+  return IS_LINUX ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+}
+
 function resizeCanvases() {
   const bg = document.querySelector<HTMLCanvasElement>("#ascii-bg-canvas");
   if (bg) {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = canvasDpr();
     bg.width = Math.max(1, Math.floor(window.innerWidth * dpr));
     bg.height = Math.max(1, Math.floor(window.innerHeight * dpr));
     const ctx = bg.getContext("2d");
@@ -113,7 +119,7 @@ function resizeCanvases() {
   const launch = document.querySelector<HTMLElement>(".launch");
   if (hero && launch) {
     const rect = launch.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = canvasDpr();
     hero.width = Math.max(1, Math.floor(rect.width * dpr));
     hero.height = Math.max(1, Math.floor(rect.height * dpr));
     const ctx = hero.getContext("2d");

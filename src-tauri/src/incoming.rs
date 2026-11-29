@@ -1,9 +1,24 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
 
 use crate::IncomingRow;
 use crate::archive;
 use crate::games::ModFormat;
 use crate::settings;
+
+const MAX_SCAN_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Clone)]
+struct CachedScanEntry {
+    len: u64,
+    modified_nanos: u128,
+    names: Vec<String>,
+    hash: String,
+}
+
+static DOWNLOAD_SCAN_CACHE: Mutex<Option<HashMap<PathBuf, CachedScanEntry>>> = Mutex::new(None);
 
 #[cfg(test)]
 pub fn collect_incoming(
@@ -109,6 +124,7 @@ pub fn download_entries(dir: &Path) -> Vec<(String, Vec<String>, u64, String)> {
     let mut files: Vec<_> = read.flatten().collect();
     files.sort_by_key(|entry| entry.file_name());
     let mut found = Vec::new();
+    let mut seen_paths = Vec::new();
     for entry in files {
         if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
@@ -118,16 +134,67 @@ pub fn download_entries(dir: &Path) -> Vec<(String, Vec<String>, u64, String)> {
             continue;
         }
         let path = entry.path();
-        let age = file_age_days(&path);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_SCAN_FILE_BYTES {
+            continue;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .map(|e| e.as_secs() / 86_400)
+            .unwrap_or(0);
         if age > settings::SCAN_DAYS {
             continue;
         }
-        found.push((
-            filename.clone(),
-            archive_names(&path, &filename),
-            age,
-            file_hash(&path),
-        ));
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let len = meta.len();
+        seen_paths.push(path.clone());
+
+        let cached = DOWNLOAD_SCAN_CACHE
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .and_then(|map| map.get(&path))
+                    .filter(|item| item.len == len && item.modified_nanos == modified_nanos)
+                    .cloned()
+            });
+
+        let (names, hash) = if let Some(hit) = cached {
+            (hit.names, hit.hash)
+        } else {
+            let names = archive_names(&path, &filename);
+            let hash = file_hash(&path);
+            if let Ok(mut guard) = DOWNLOAD_SCAN_CACHE.lock() {
+                let map = guard.get_or_insert_with(HashMap::new);
+                map.insert(
+                    path,
+                    CachedScanEntry {
+                        len,
+                        modified_nanos,
+                        names: names.clone(),
+                        hash: hash.clone(),
+                    },
+                );
+            }
+            (names, hash)
+        };
+
+        found.push((filename, names, age, hash));
+    }
+    if let Ok(mut guard) = DOWNLOAD_SCAN_CACHE.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.retain(|path, _| !path.starts_with(dir) || seen_paths.contains(path));
+        }
     }
     found
 }
@@ -255,16 +322,6 @@ fn seven_zip_entry_names(text: &str, archive_name: &str) -> Vec<String> {
     }
     flush(&mut names, &mut current, directory);
     names
-}
-
-fn file_age_days(path: &Path) -> u64 {
-    let Ok(modified) = std::fs::metadata(path).and_then(|meta| meta.modified()) else {
-        return 0;
-    };
-    match modified.elapsed() {
-        Ok(elapsed) => elapsed.as_secs() / 86_400,
-        Err(_) => 0,
-    }
 }
 
 fn file_hash(path: &Path) -> String {

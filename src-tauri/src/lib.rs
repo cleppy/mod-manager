@@ -485,8 +485,16 @@ fn key_path(dir: &Path) -> PathBuf {
     dir.join(KEY_FILE)
 }
 
+static API_KEY_CACHE: Mutex<Option<String>> = Mutex::new(None);
+
+fn cache_api_key(key: String) {
+    if let Ok(mut guard) = API_KEY_CACHE.lock() {
+        *guard = Some(key);
+    }
+}
+
 fn store_api_key(dir: &Path, key: &str) -> Result<(), String> {
-    match keyring::Entry::new(KEY_SERVICE, KEY_USER) {
+    let res = match keyring::Entry::new(KEY_SERVICE, KEY_USER) {
         Ok(entry) => match entry.set_password(key) {
             Ok(()) => {
                 let _ = std::fs::remove_file(key_path(dir));
@@ -495,7 +503,11 @@ fn store_api_key(dir: &Path, key: &str) -> Result<(), String> {
             Err(_) => write_key_file(dir, key),
         },
         Err(_) => write_key_file(dir, key),
+    };
+    if res.is_ok() {
+        cache_api_key(key.to_string());
     }
+    res
 }
 
 fn write_key_file(dir: &Path, key: &str) -> Result<(), String> {
@@ -517,17 +529,30 @@ fn read_key_file(dir: &Path) -> String {
 }
 
 fn read_api_key(dir: &Path) -> String {
+    if let Ok(guard) = API_KEY_CACHE.lock() {
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+    }
+    // Check fast local key file first to avoid slow Linux D-Bus Secret Service round-trips.
+    let file_key = read_key_file(dir);
+    if !file_key.is_empty() {
+        cache_api_key(file_key.clone());
+        return file_key;
+    }
     for service in [KEY_SERVICE, LEGACY_KEY_SERVICE] {
         if let Ok(entry) = keyring::Entry::new(service, KEY_USER) {
             if let Ok(key) = entry.get_password() {
                 let key = key.trim().to_string();
                 if !key.is_empty() {
+                    cache_api_key(key.clone());
                     return key;
                 }
             }
         }
     }
-    read_key_file(dir)
+    cache_api_key(String::new());
+    String::new()
 }
 
 fn forget_api_key(dir: &Path) {
@@ -537,6 +562,7 @@ fn forget_api_key(dir: &Path) {
         }
     }
     let _ = std::fs::remove_file(key_path(dir));
+    cache_api_key(String::new());
 }
 
 fn api_key_is_stored(dir: &Path) -> bool {
@@ -1975,17 +2001,40 @@ fn spawn_link(app: tauri::AppHandle, url: String) {
     });
 }
 
+async fn run_blocking<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|_| "Background operation failed.".to_string())?
+}
+
+async fn run_blocking_or<T, F>(default: T, work: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .unwrap_or(default)
+}
+
 #[tauri::command]
-fn list_mods(app: tauri::AppHandle) -> Vec<ModRow> {
-    let Ok(saved) = load_settings(&app) else {
-        return Vec::new();
-    };
-    let Ok(game_dir) = resolve_game_dir(&saved) else {
-        return Vec::new();
-    };
-    let _ = persist_installed_versions(&app);
-    let saved = load_settings(&app).unwrap_or(saved);
-    list_mod_rows(&game_dir, &saved)
+async fn list_mods(app: tauri::AppHandle) -> Vec<ModRow> {
+    run_blocking_or(Vec::new(), move || {
+        let Ok(saved) = load_settings(&app) else {
+            return Vec::new();
+        };
+        let Ok(game_dir) = resolve_game_dir(&saved) else {
+            return Vec::new();
+        };
+        let _ = persist_installed_versions(&app);
+        let saved = load_settings(&app).unwrap_or(saved);
+        list_mod_rows(&game_dir, &saved)
+    })
+    .await
 }
 
 fn toggle_pak_mod(mods: &Path, name: &str, enabled: bool) -> Result<(), String> {
@@ -2088,121 +2137,140 @@ fn remove_ron_bank_mod(game_dir: &Path, name: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_enabled(app: tauri::AppHandle, name: String, enabled: bool) -> Result<(), String> {
-    plain_name(&name)?;
-    let game_dir = require_stopped(&app)?;
-    let saved = load_settings(&app)?;
-    let adapter = active_adapter(&saved);
-    match adapter.format {
-        games::ModFormat::UnrealPak => {
-            if adapter.id == games::READY_OR_NOT && name.to_ascii_lowercase().ends_with(".bank") {
-                return toggle_ron_bank_mod(&game_dir, &name, enabled);
+async fn set_enabled(app: tauri::AppHandle, name: String, enabled: bool) -> Result<(), String> {
+    run_blocking(move || {
+        plain_name(&name)?;
+        let game_dir = require_stopped(&app)?;
+        let saved = load_settings(&app)?;
+        let adapter = active_adapter(&saved);
+        match adapter.format {
+            games::ModFormat::UnrealPak => {
+                if adapter.id == games::READY_OR_NOT && name.to_ascii_lowercase().ends_with(".bank")
+                {
+                    return toggle_ron_bank_mod(&game_dir, &name, enabled);
+                }
+                toggle_pak_mod(&adapter.mod_root(&game_dir), &name, enabled)
             }
-            toggle_pak_mod(&adapter.mod_root(&game_dir), &name, enabled)
-        }
-        games::ModFormat::FolderMods => {
-            let mods = adapter.mod_root(&game_dir);
-            let from = mods.join(if enabled {
-                format!("{name}.disabled")
-            } else {
-                name.clone()
-            });
-            let to = mods.join(if enabled {
-                name
-            } else {
-                format!("{name}.disabled")
-            });
-            std::fs::rename(from, to).map_err(|_| "Could not update that mod.".to_string())
-        }
-        games::ModFormat::Source2Vpk => deadlock::set_vpk_enabled(&game_dir, &name, enabled),
-        games::ModFormat::DarktideLua => {
-            let mut order = read_order(&game_dir)?;
-            if enabled {
-                load_order::add(&mut order, &name);
-                load_order::enable(&mut order, &name);
-            } else {
-                load_order::disable(&mut order, &name);
+            games::ModFormat::FolderMods => {
+                let mods = adapter.mod_root(&game_dir);
+                let from = mods.join(if enabled {
+                    format!("{name}.disabled")
+                } else {
+                    name.clone()
+                });
+                let to = mods.join(if enabled {
+                    name
+                } else {
+                    format!("{name}.disabled")
+                });
+                std::fs::rename(from, to).map_err(|_| "Could not update that mod.".to_string())
             }
-            write_order(&game_dir, &order)
+            games::ModFormat::Source2Vpk => deadlock::set_vpk_enabled(&game_dir, &name, enabled),
+            games::ModFormat::DarktideLua => {
+                let mut order = read_order(&game_dir)?;
+                if enabled {
+                    load_order::add(&mut order, &name);
+                    load_order::enable(&mut order, &name);
+                } else {
+                    load_order::disable(&mut order, &name);
+                }
+                write_order(&game_dir, &order)
+            }
         }
-    }
+    })
+    .await
 }
 
 #[tauri::command]
-fn reorder(app: tauri::AppHandle, names: Vec<String>) -> Result<(), String> {
-    let saved = load_settings(&app)?;
-    let adapter = active_adapter(&saved);
-    if !adapter.supports_load_order {
-        return Err(format!("{} does not use a mod load order.", adapter.title));
-    }
-    let game_dir = require_stopped(&app)?;
-    if adapter.format == games::ModFormat::Source2Vpk {
-        return deadlock::reorder_vpk_mods(&game_dir, &names);
-    }
-    let mut order = read_order(&game_dir)?;
-    load_order::reorder(&mut order, &names);
-    write_order(&game_dir, &order)
+async fn reorder(app: tauri::AppHandle, names: Vec<String>) -> Result<(), String> {
+    run_blocking(move || {
+        let saved = load_settings(&app)?;
+        let adapter = active_adapter(&saved);
+        if !adapter.supports_load_order {
+            return Err(format!("{} does not use a mod load order.", adapter.title));
+        }
+        let game_dir = require_stopped(&app)?;
+        if adapter.format == games::ModFormat::Source2Vpk {
+            return deadlock::reorder_vpk_mods(&game_dir, &names);
+        }
+        let mut order = read_order(&game_dir)?;
+        load_order::reorder(&mut order, &names);
+        write_order(&game_dir, &order)
+    })
+    .await
 }
 
 #[tauri::command]
-fn remove_mod(app: tauri::AppHandle, name: String) -> Result<(), String> {
-    plain_name(&name)?;
-    let game_dir = require_stopped(&app)?;
-    let mut saved = load_settings(&app)?;
-    let adapter = active_adapter(&saved);
-    match adapter.format {
-        games::ModFormat::UnrealPak => {
-            if adapter.id == games::READY_OR_NOT && name.to_ascii_lowercase().ends_with(".bank") {
-                remove_ron_bank_mod(&game_dir, &name)?;
-            } else {
-                remove_pak_mod_files(&adapter.mod_root(&game_dir), &name)?;
+async fn remove_mod(app: tauri::AppHandle, name: String) -> Result<(), String> {
+    run_blocking(move || {
+        plain_name(&name)?;
+        let game_dir = require_stopped(&app)?;
+        let mut saved = load_settings(&app)?;
+        let adapter = active_adapter(&saved);
+        match adapter.format {
+            games::ModFormat::UnrealPak => {
+                if adapter.id == games::READY_OR_NOT && name.to_ascii_lowercase().ends_with(".bank")
+                {
+                    remove_ron_bank_mod(&game_dir, &name)?;
+                } else {
+                    remove_pak_mod_files(&adapter.mod_root(&game_dir), &name)?;
+                }
             }
-        }
-        games::ModFormat::FolderMods => {
-            let mods = adapter.mod_root(&game_dir);
-            for path in [mods.join(&name), mods.join(format!("{name}.disabled"))] {
-                if path.is_dir() {
-                    std::fs::remove_dir_all(path).map_err(public_error)?;
+            games::ModFormat::FolderMods => {
+                let mods = adapter.mod_root(&game_dir);
+                for path in [mods.join(&name), mods.join(format!("{name}.disabled"))] {
+                    if path.is_dir() {
+                        std::fs::remove_dir_all(path).map_err(public_error)?;
+                    }
+                }
+            }
+            games::ModFormat::Source2Vpk => {
+                deadlock::remove_vpk_mod(&game_dir, &name)?;
+            }
+            games::ModFormat::DarktideLua => {
+                let mut order = read_order(&game_dir)?;
+                load_order::remove(&mut order, &name);
+                write_order(&game_dir, &order)?;
+                let folder = game_dir.join("mods").join(&name);
+                if folder.is_dir() {
+                    std::fs::remove_dir_all(folder).map_err(public_error)?;
                 }
             }
         }
-        games::ModFormat::Source2Vpk => {
-            deadlock::remove_vpk_mod(&game_dir, &name)?;
+        let game_id = adapter.id;
+        if let Some(pack_list) = saved.packs.get_mut(&game_id) {
+            pack_list.retain(|item| item != &name);
         }
-        games::ModFormat::DarktideLua => {
-            let mut order = read_order(&game_dir)?;
-            load_order::remove(&mut order, &name);
-            write_order(&game_dir, &order)?;
-            let folder = game_dir.join("mods").join(&name);
-            if folder.is_dir() {
-                std::fs::remove_dir_all(folder).map_err(public_error)?;
-            }
-        }
-    }
-    let game_id = adapter.id;
-    if let Some(pack_list) = saved.packs.get_mut(&game_id) {
-        pack_list.retain(|item| item != &name);
-    }
-    saved.pack.retain(|item| item != &name);
-    let _ = save_settings(&app, &saved);
-    Ok(())
+        saved.pack.retain(|item| item != &name);
+        let _ = save_settings(&app, &saved);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-fn incoming(app: tauri::AppHandle) -> Vec<IncomingRow> {
-    let saved = load_settings(&app).unwrap_or_else(|_| empty_settings());
-    let adapter = active_adapter(&saved);
-    let scanned = effective_downloads_dir(&app, &saved)
-        .as_deref()
-        .map(incoming::download_entries)
-        .unwrap_or_default();
-    let skipped = skips_for_game(&saved.skipped, &adapter.id);
-    let allow_banks = adapter.id == games::READY_OR_NOT;
-    let mut rows = incoming::collect_incoming_for_game(&scanned, &skipped, adapter.format, allow_banks);
-    if let Ok(cache) = cache_dir(&app) {
-        rows.extend(cached_incoming(&cache, &skipped, &adapter.id));
-    }
-    rows
+async fn incoming(app: tauri::AppHandle) -> Vec<IncomingRow> {
+    run_blocking_or(Vec::new(), move || {
+        let saved = load_settings(&app).unwrap_or_else(|_| empty_settings());
+        let adapter = active_adapter(&saved);
+        let scanned = effective_downloads_dir(&app, &saved)
+            .as_deref()
+            .map(incoming::download_entries)
+            .unwrap_or_default();
+        let skipped = skips_for_game(&saved.skipped, &adapter.id);
+        let allow_banks = adapter.id == games::READY_OR_NOT;
+        let mut rows = incoming::collect_incoming_for_game(
+            &scanned,
+            &skipped,
+            adapter.format,
+            allow_banks,
+        );
+        if let Ok(cache) = cache_dir(&app) {
+            rows.extend(cached_incoming(&cache, &skipped, &adapter.id));
+        }
+        rows
+    })
+    .await
 }
 
 fn cached_incoming(cache: &Path, skipped: &[String], game_id: &str) -> Vec<IncomingRow> {
@@ -2246,120 +2314,135 @@ fn cached_incoming(cache: &Path, skipped: &[String], game_id: &str) -> Vec<Incom
 }
 
 #[tauri::command]
-fn rename_mod(app: tauri::AppHandle, name: String, new_name: String) -> Result<String, String> {
-    plain_name(&name)?;
-    let game_dir = require_stopped(&app)?;
-    let mut saved = load_settings(&app)?;
-    let adapter = active_adapter(&saved);
-    if adapter.format != games::ModFormat::Source2Vpk {
-        return Err(format!("Renaming is only supported for {} VPK mods.", adapter.title));
-    }
-    let renamed = deadlock::rename_vpk_mod(&game_dir, &name, &new_name)?;
-    let game_id = adapter.id;
-    for record in &mut saved.mods {
-        if record.folder == name && record.game.as_deref().unwrap_or(games::DARKTIDE) == game_id {
-            record.folder = renamed.clone();
+async fn rename_mod(
+    app: tauri::AppHandle,
+    name: String,
+    new_name: String,
+) -> Result<String, String> {
+    run_blocking(move || {
+        plain_name(&name)?;
+        let game_dir = require_stopped(&app)?;
+        let mut saved = load_settings(&app)?;
+        let adapter = active_adapter(&saved);
+        if adapter.format != games::ModFormat::Source2Vpk {
+            return Err(format!(
+                "Renaming is only supported for {} VPK mods.",
+                adapter.title
+            ));
         }
-    }
-    if let Some(pack_list) = saved.packs.get_mut(&game_id) {
-        for item in pack_list.iter_mut() {
+        let renamed = deadlock::rename_vpk_mod(&game_dir, &name, &new_name)?;
+        let game_id = adapter.id;
+        for record in &mut saved.mods {
+            if record.folder == name
+                && record.game.as_deref().unwrap_or(games::DARKTIDE) == game_id
+            {
+                record.folder = renamed.clone();
+            }
+        }
+        if let Some(pack_list) = saved.packs.get_mut(&game_id) {
+            for item in pack_list.iter_mut() {
+                if *item == name {
+                    *item = renamed.clone();
+                }
+            }
+        }
+        for item in &mut saved.pack {
             if *item == name {
                 *item = renamed.clone();
             }
         }
-    }
-    for item in &mut saved.pack {
-        if *item == name {
-            *item = renamed.clone();
-        }
-    }
-    let _ = save_settings(&app, &saved);
-    Ok(renamed)
+        let _ = save_settings(&app, &saved);
+        Ok(renamed)
+    })
+    .await
 }
 
 #[tauri::command]
-fn confirm_install(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    checked_id(&id)?;
-    let (archive_key, only) = split_install_id(&id);
-    let saved = load_settings(&app)?;
-    let adapter = active_adapter(&saved);
-    let game_id = adapter.id.clone();
-    let game_dir = require_stopped(&app)?;
-    let cache = cache_dir(&app)?;
-    let cached = read_cached_row(&cache, &id)
-        .or_else(|| read_cached_row(&cache, &archive_key))
-        .or_else(|| cached_row_for_hash(&cache, &archive_key));
-    if cached.as_ref().is_some_and(|row| row.game != game_id) {
-        return Err("Select the game this download was made for.".into());
-    }
-    let archive_path = find_download(&app, &archive_key)?;
-    let archive_hint: Option<String> = cached
-        .as_ref()
-        .and_then(|row| row.hint_name.clone())
-        .or_else(|| {
-            archive_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-        });
-    let owned = read_archive(&archive_path)?;
-    let refs: Vec<(&str, &[u8])> = owned
-        .iter()
-        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
-        .collect();
-    install_archive_for_adapter_with_hint(
-        &adapter,
-        &game_dir,
-        &refs,
-        false,
-        only.as_deref(),
-        archive_hint.as_deref(),
-    )?;
-    record_skip_token(&app, &game_id, &id, &archive_path, only.is_none())?;
-    let names: Vec<String> = refs.iter().map(|(name, _)| (*name).to_string()).collect();
-    let allow_banks = adapter.id == games::READY_OR_NOT;
-    let detected = archive::classify_for_format_with_hint(
-        &names,
-        adapter.format,
-        allow_banks,
-        archive_hint.as_deref(),
-    );
-    if adapter.supports_patch
-        && detected
-            .iter()
-            .any(|item| matches!(item, archive::Detected::Loader))
-    {
-        apply_patch(&app, true)?;
-    }
-    let installed = installed_names(&detected, only.as_deref());
-    let stamp = installed.len() == 1;
-    let mods_root = adapter.mod_root(&game_dir);
-    for name in &installed {
-        let version = match adapter.format {
-            games::ModFormat::UnrealPak | games::ModFormat::Source2Vpk => None,
-            games::ModFormat::DarktideLua | games::ModFormat::FolderMods => {
-                read_mod_meta(&mods_root.join(name)).0
-            }
-        };
-        let mod_id = if stamp {
-            cached.as_ref().and_then(|row| row.nexus_mod_id)
-        } else {
-            None
-        };
-        let file_id = if stamp {
-            cached.as_ref().and_then(|row| row.nexus_file_id)
-        } else {
-            None
-        };
-        remember_installed(&app, &game_id, name, mod_id, file_id, version)?;
-    }
-    remove_cached_install(&cache, &id, only.is_none());
-    if let Some(row) = &cached {
-        if row.kind == "pack" {
-            let _ = std::fs::remove_file(&row.path);
+async fn confirm_install(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    run_blocking(move || {
+        checked_id(&id)?;
+        let (archive_key, only) = split_install_id(&id);
+        let saved = load_settings(&app)?;
+        let adapter = active_adapter(&saved);
+        let game_id = adapter.id.clone();
+        let game_dir = require_stopped(&app)?;
+        let cache = cache_dir(&app)?;
+        let cached = read_cached_row(&cache, &id)
+            .or_else(|| read_cached_row(&cache, &archive_key))
+            .or_else(|| cached_row_for_hash(&cache, &archive_key));
+        if cached.as_ref().is_some_and(|row| row.game != game_id) {
+            return Err("Select the game this download was made for.".into());
         }
-    }
-    Ok(())
+        let archive_path = find_download(&app, &archive_key)?;
+        let archive_hint: Option<String> = cached
+            .as_ref()
+            .and_then(|row| row.hint_name.clone())
+            .or_else(|| {
+                archive_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            });
+        let owned = read_archive(&archive_path)?;
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        install_archive_for_adapter_with_hint(
+            &adapter,
+            &game_dir,
+            &refs,
+            false,
+            only.as_deref(),
+            archive_hint.as_deref(),
+        )?;
+        record_skip_token(&app, &game_id, &id, &archive_path, only.is_none())?;
+        let names: Vec<String> = refs.iter().map(|(name, _)| (*name).to_string()).collect();
+        let allow_banks = adapter.id == games::READY_OR_NOT;
+        let detected = archive::classify_for_format_with_hint(
+            &names,
+            adapter.format,
+            allow_banks,
+            archive_hint.as_deref(),
+        );
+        if adapter.supports_patch
+            && detected
+                .iter()
+                .any(|item| matches!(item, archive::Detected::Loader))
+        {
+            apply_patch(&app, true)?;
+        }
+        let installed = installed_names(&detected, only.as_deref());
+        let stamp = installed.len() == 1;
+        let mods_root = adapter.mod_root(&game_dir);
+        for name in &installed {
+            let version = match adapter.format {
+                games::ModFormat::UnrealPak | games::ModFormat::Source2Vpk => None,
+                games::ModFormat::DarktideLua | games::ModFormat::FolderMods => {
+                    read_mod_meta(&mods_root.join(name)).0
+                }
+            };
+            let mod_id = if stamp {
+                cached.as_ref().and_then(|row| row.nexus_mod_id)
+            } else {
+                None
+            };
+            let file_id = if stamp {
+                cached.as_ref().and_then(|row| row.nexus_file_id)
+            } else {
+                None
+            };
+            remember_installed(&app, &game_id, name, mod_id, file_id, version)?;
+        }
+        remove_cached_install(&cache, &id, only.is_none());
+        if let Some(row) = &cached {
+            if row.kind == "pack" {
+                let _ = std::fs::remove_file(&row.path);
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 fn installed_names(detected: &[archive::Detected], only: Option<&str>) -> Vec<String> {
@@ -2442,58 +2525,64 @@ fn remove_cached_install(cache: &Path, id: &str, whole: bool) {
 }
 
 #[tauri::command]
-fn skip_incoming(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    checked_id(&id)?;
-    let mut saved = load_settings(&app)?;
-    let hash = if is_sha256_hex(&id) || incoming::split_row_id(&id).is_some() {
-        id.clone()
-    } else {
-        find_download(&app, &id)
-            .ok()
-            .and_then(|path| file_sha256(&path))
-            .unwrap_or_else(|| id.clone())
-    };
-    let game_id = active_game_id(&saved).to_string();
-    note_skipped(&mut saved.skipped, &format!("{game_id}::{hash}"));
-    save_settings(&app, &saved)?;
-    if let Ok(cache) = cache_dir(&app) {
-        let cached = read_cached_row(&cache, &id);
-        remove_cached_row(&cache, &id);
-        if let Some(row) = cached.filter(|row| row.kind == "pack") {
-            let _ = std::fs::remove_file(row.path);
+async fn skip_incoming(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    run_blocking(move || {
+        checked_id(&id)?;
+        let mut saved = load_settings(&app)?;
+        let hash = if is_sha256_hex(&id) || incoming::split_row_id(&id).is_some() {
+            id.clone()
+        } else {
+            find_download(&app, &id)
+                .ok()
+                .and_then(|path| file_sha256(&path))
+                .unwrap_or_else(|| id.clone())
+        };
+        let game_id = active_game_id(&saved).to_string();
+        note_skipped(&mut saved.skipped, &format!("{game_id}::{hash}"));
+        save_settings(&app, &saved)?;
+        if let Ok(cache) = cache_dir(&app) {
+            let cached = read_cached_row(&cache, &id);
+            remove_cached_row(&cache, &id);
+            if let Some(row) = cached.filter(|row| row.kind == "pack") {
+                let _ = std::fs::remove_file(row.path);
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-fn patch_status(app: tauri::AppHandle) -> String {
-    let Ok(saved) = load_settings(&app) else {
-        return "unknown".into();
-    };
-    let game_id = active_game_id(&saved);
-    if game_id != games::DARKTIDE && game_id != games::DEADLOCK {
-        return "not used".into();
-    }
-    let Ok(game_dir) = resolve_game_dir(&saved) else {
-        return "unknown".into();
-    };
-    let state = if game_id == games::DEADLOCK {
-        deadlock::patch_state(&game_dir)
-    } else {
-        read_patch_state(&game_dir)
-    };
-    patch_word(state).to_string()
+async fn patch_status(app: tauri::AppHandle) -> String {
+    run_blocking_or("unknown".into(), move || {
+        let Ok(saved) = load_settings(&app) else {
+            return "unknown".into();
+        };
+        let game_id = active_game_id(&saved);
+        if game_id != games::DARKTIDE && game_id != games::DEADLOCK {
+            return "not used".into();
+        }
+        let Ok(game_dir) = resolve_game_dir(&saved) else {
+            return "unknown".into();
+        };
+        let state = if game_id == games::DEADLOCK {
+            deadlock::patch_state(&game_dir)
+        } else {
+            read_patch_state(&game_dir)
+        };
+        patch_word(state).to_string()
+    })
+    .await
 }
 
 #[tauri::command]
-fn enable_patch(app: tauri::AppHandle) -> Result<(), String> {
-    apply_patch(&app, true)
+async fn enable_patch(app: tauri::AppHandle) -> Result<(), String> {
+    run_blocking(move || apply_patch(&app, true)).await
 }
 
 #[tauri::command]
-fn disable_patch(app: tauri::AppHandle) -> Result<(), String> {
-    apply_patch(&app, false)
+async fn disable_patch(app: tauri::AppHandle) -> Result<(), String> {
+    run_blocking(move || apply_patch(&app, false)).await
 }
 
 #[tauri::command]
@@ -3131,30 +3220,33 @@ fn incoming_label(detected: &[archive::Detected], path: &Path) -> (String, Strin
 }
 
 #[tauri::command]
-fn auto_find_game(app: tauri::AppHandle, game_id: String) -> Result<Vec<String>, String> {
-    let settings = load_settings(&app)?;
-    if games::resolve_adapter(&game_id, &settings.games).is_none() {
-        return Err("Choose a supported game.".into());
-    }
-    let saved = settings
-        .games
-        .iter()
-        .find(|game| game.id == game_id)
-        .map(|game| game.path.clone());
-    let mut found = discover_game_dirs(&game_id, &settings.games);
-    if let Some(path) = saved.filter(|path| path.is_dir()) {
-        if !found.iter().any(|found| found == &path) {
-            found.push(path);
+async fn auto_find_game(app: tauri::AppHandle, game_id: String) -> Result<Vec<String>, String> {
+    run_blocking(move || {
+        let settings = load_settings(&app)?;
+        if games::resolve_adapter(&game_id, &settings.games).is_none() {
+            return Err("Choose a supported game.".into());
         }
-    }
-    let found = found
-        .into_iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>();
-    if found.len() == 1 {
-        add_game(app, game_id, found[0].clone())?;
-    }
-    Ok(found)
+        let saved = settings
+            .games
+            .iter()
+            .find(|game| game.id == game_id)
+            .map(|game| game.path.clone());
+        let mut found = discover_game_dirs(&game_id, &settings.games);
+        if let Some(path) = saved.filter(|path| path.is_dir()) {
+            if !found.iter().any(|found| found == &path) {
+                found.push(path);
+            }
+        }
+        let found = found
+            .into_iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        if found.len() == 1 {
+            add_game(app, game_id, found[0].clone())?;
+        }
+        Ok(found)
+    })
+    .await
 }
 
 fn count_files_recursive(dir: &Path) -> usize {
@@ -3277,37 +3369,46 @@ fn migrate_ron_root_paks_in(game_dir: &Path) -> Result<usize, String> {
 }
 
 #[tauri::command]
-fn ron_status(app: tauri::AppHandle) -> RonStatus {
-    let Ok(saved) = load_settings(&app) else {
-        return RonStatus::default();
-    };
-    if active_game_id(&saved) != games::READY_OR_NOT {
-        return RonStatus::default();
-    }
-    let Ok(game_dir) = resolve_game_dir(&saved) else {
-        return RonStatus::default();
-    };
-    inspect_ron_status(&game_dir)
+async fn ron_status(app: tauri::AppHandle) -> RonStatus {
+    run_blocking_or(RonStatus::default(), move || {
+        let Ok(saved) = load_settings(&app) else {
+            return RonStatus::default();
+        };
+        if active_game_id(&saved) != games::READY_OR_NOT {
+            return RonStatus::default();
+        }
+        let Ok(game_dir) = resolve_game_dir(&saved) else {
+            return RonStatus::default();
+        };
+        inspect_ron_status(&game_dir)
+    })
+    .await
 }
 
 #[tauri::command]
-fn clear_ron_mod_io(app: tauri::AppHandle) -> Result<usize, String> {
-    let saved = load_settings(&app)?;
-    if active_game_id(&saved) != games::READY_OR_NOT {
-        return Err("mod.io cleanup is only available for Ready or Not.".into());
-    }
-    let game_dir = require_stopped(&app)?;
-    clear_ron_mod_io_in(&game_dir)
+async fn clear_ron_mod_io(app: tauri::AppHandle) -> Result<usize, String> {
+    run_blocking(move || {
+        let saved = load_settings(&app)?;
+        if active_game_id(&saved) != games::READY_OR_NOT {
+            return Err("mod.io cleanup is only available for Ready or Not.".into());
+        }
+        let game_dir = require_stopped(&app)?;
+        clear_ron_mod_io_in(&game_dir)
+    })
+    .await
 }
 
 #[tauri::command]
-fn migrate_ron_root_paks(app: tauri::AppHandle) -> Result<usize, String> {
-    let saved = load_settings(&app)?;
-    if active_game_id(&saved) != games::READY_OR_NOT {
-        return Err("This action is only available for Ready or Not.".into());
-    }
-    let game_dir = require_stopped(&app)?;
-    migrate_ron_root_paks_in(&game_dir)
+async fn migrate_ron_root_paks(app: tauri::AppHandle) -> Result<usize, String> {
+    run_blocking(move || {
+        let saved = load_settings(&app)?;
+        if active_game_id(&saved) != games::READY_OR_NOT {
+            return Err("This action is only available for Ready or Not.".into());
+        }
+        let game_dir = require_stopped(&app)?;
+        migrate_ron_root_paks_in(&game_dir)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3347,110 +3448,121 @@ fn set_pack(app: tauri::AppHandle, names: Vec<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn export_pack(app: tauri::AppHandle) -> Result<String, String> {
-    let mut saved = load_settings(&app)?;
-    let adapter = active_adapter(&saved);
-    let game_dir = resolve_game_dir(&saved)?;
-    let downloads = effective_downloads_dir(&app, &saved).ok_or("No downloads folder set.")?;
-    let dest = pack::pack_dest(&downloads, &[]);
-    pack::write_pack_for_adapter(&game_dir, &adapter, &dest, &saved.pack)?;
-    if let Some(hash) = file_sha256(&dest) {
-        note_skipped(&mut saved.skipped, &format!("{}::{hash}", adapter.id));
-        note_skipped(&mut saved.skipped, &hash);
-        let _ = save_settings(&app, &saved);
-    }
-    Ok(dest.display().to_string())
-}
-
-#[tauri::command]
-fn import_pack(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let saved = load_settings(&app)?;
-    let adapter = active_adapter(&saved);
-    let game_id = adapter.id.clone();
-    let source = PathBuf::from(path);
-    if !source.is_file()
-        || !source
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-    {
-        return Err("Choose a mod pack ZIP file.".into());
-    }
-    let size = std::fs::metadata(&source).map_err(public_error)?.len();
-    if size > DOWNLOAD_CAP {
-        return Err("That pack is too large to import.".into());
-    }
-    let files = read_archive(&source)?;
-    if files.iter().any(|(name, _)| archive::is_zip_slip(name)) {
-        return Err("That pack tried to write outside the game folder.".into());
-    }
-    let names: Vec<String> = files.iter().map(|(name, _)| name.clone()).collect();
-    let allow_banks = adapter.id == games::READY_OR_NOT;
-    let detected = archive::classify_for_format_with_options(&names, adapter.format, allow_banks);
-    let mods: HashSet<String> = detected
-        .iter()
-        .filter_map(|item| match item {
-            archive::Detected::Mod { name, .. }
-            | archive::Detected::Pak { name, .. }
-            | archive::Detected::Bank { name, .. }
-            | archive::Detected::Vpk { name, .. }
-            | archive::Detected::Folder { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
-    if mods.is_empty()
-        || detected
-            .iter()
-            .any(|item| matches!(item, archive::Detected::Loader))
-    {
-        return Err(format!(
-            "This ZIP does not contain an installable {} mod pack.",
-            adapter.title
-        ));
-    }
-    let hash = file_sha256(&source).ok_or("Could not read that pack.")?;
-    let cache = cache_dir(&app)?;
-    let dir = cache.join("nexus");
-    std::fs::create_dir_all(&dir).map_err(public_error)?;
-    let dest = dir.join(format!("mod-manager-pack-{hash}.zip"));
-    if !dest.is_file() {
-        if let Err(err) = std::fs::copy(&source, &dest) {
-            let _ = std::fs::remove_file(&dest);
-            return Err(public_error(err));
+async fn export_pack(app: tauri::AppHandle) -> Result<String, String> {
+    run_blocking(move || {
+        let mut saved = load_settings(&app)?;
+        let adapter = active_adapter(&saved);
+        let game_dir = resolve_game_dir(&saved)?;
+        let downloads =
+            effective_downloads_dir(&app, &saved).ok_or("No downloads folder set.")?;
+        let dest = pack::pack_dest(&downloads, &[]);
+        pack::write_pack_for_adapter(&game_dir, &adapter, &dest, &saved.pack)?;
+        if let Some(hash) = file_sha256(&dest) {
+            note_skipped(&mut saved.skipped, &format!("{}::{hash}", adapter.id));
+            note_skipped(&mut saved.skipped, &hash);
+            let _ = save_settings(&app, &saved);
         }
-    }
-    let filename = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("Shared pack.zip");
-    let row = CachedDownload {
-        id: hash,
-        label: format!("{filename} · {} mods", mods.len()),
-        kind: "pack".into(),
-        installable: true,
-        path: dest.display().to_string(),
-        game: game_id,
-        nexus_mod_id: None,
-        nexus_file_id: None,
-        hint_name: None,
-    };
-    if let Err(err) = write_cached_row(&cache, &row) {
-        let _ = std::fs::remove_file(dest);
-        return Err(err);
-    }
-    let _ = app.emit("incoming-changed", ());
-    Ok(())
+        Ok(dest.display().to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-fn game_dirs(app: tauri::AppHandle, game_id: String) -> Vec<String> {
-    let saved = load_settings(&app).unwrap_or_else(|_| empty_settings());
-    let current = saved
-        .games
-        .iter()
-        .find(|game| game.id == game_id)
-        .map(|game| game.path.as_path());
-    game_dir_choices(current, &discover_game_dirs(&game_id, &saved.games))
+async fn import_pack(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let saved = load_settings(&app)?;
+        let adapter = active_adapter(&saved);
+        let game_id = adapter.id.clone();
+        let source = PathBuf::from(path);
+        if !source.is_file()
+            || !source
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        {
+            return Err("Choose a mod pack ZIP file.".into());
+        }
+        let size = std::fs::metadata(&source).map_err(public_error)?.len();
+        if size > DOWNLOAD_CAP {
+            return Err("That pack is too large to import.".into());
+        }
+        let files = read_archive(&source)?;
+        if files.iter().any(|(name, _)| archive::is_zip_slip(name)) {
+            return Err("That pack tried to write outside the game folder.".into());
+        }
+        let names: Vec<String> = files.iter().map(|(name, _)| name.clone()).collect();
+        let allow_banks = adapter.id == games::READY_OR_NOT;
+        let detected =
+            archive::classify_for_format_with_options(&names, adapter.format, allow_banks);
+        let mods: HashSet<String> = detected
+            .iter()
+            .filter_map(|item| match item {
+                archive::Detected::Mod { name, .. }
+                | archive::Detected::Pak { name, .. }
+                | archive::Detected::Bank { name, .. }
+                | archive::Detected::Vpk { name, .. }
+                | archive::Detected::Folder { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        if mods.is_empty()
+            || detected
+                .iter()
+                .any(|item| matches!(item, archive::Detected::Loader))
+        {
+            return Err(format!(
+                "This ZIP does not contain an installable {} mod pack.",
+                adapter.title
+            ));
+        }
+        let hash = file_sha256(&source).ok_or("Could not read that pack.")?;
+        let cache = cache_dir(&app)?;
+        let dir = cache.join("nexus");
+        std::fs::create_dir_all(&dir).map_err(public_error)?;
+        let dest = dir.join(format!("mod-manager-pack-{hash}.zip"));
+        if !dest.is_file() {
+            if let Err(err) = std::fs::copy(&source, &dest) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(public_error(err));
+            }
+        }
+        let filename = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Shared pack.zip");
+        let row = CachedDownload {
+            id: hash,
+            label: format!("{filename} · {} mods", mods.len()),
+            kind: "pack".into(),
+            installable: true,
+            path: dest.display().to_string(),
+            game: game_id,
+            nexus_mod_id: None,
+            nexus_file_id: None,
+            hint_name: None,
+        };
+        if let Err(err) = write_cached_row(&cache, &row) {
+            let _ = std::fs::remove_file(dest);
+            return Err(err);
+        }
+        let _ = app.emit("incoming-changed", ());
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn game_dirs(app: tauri::AppHandle, game_id: String) -> Vec<String> {
+    run_blocking_or(Vec::new(), move || {
+        let saved = load_settings(&app).unwrap_or_else(|_| empty_settings());
+        let current = saved
+            .games
+            .iter()
+            .find(|game| game.id == game_id)
+            .map(|game| game.path.as_path());
+        game_dir_choices(current, &discover_game_dirs(&game_id, &saved.games))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3588,31 +3700,37 @@ async fn check_updates(app: &tauri::AppHandle, name: &str, from_row: bool) -> Re
 }
 
 #[tauri::command]
-fn api_key_stored(app: tauri::AppHandle) -> bool {
-    config_dir(&app).is_ok_and(|dir| api_key_is_stored(&dir))
+async fn api_key_stored(app: tauri::AppHandle) -> bool {
+    run_blocking_or(false, move || {
+        config_dir(&app).is_ok_and(|dir| api_key_is_stored(&dir))
+    })
+    .await
 }
 
 #[tauri::command]
-fn download_link_notice(app: tauri::AppHandle) -> Option<String> {
-    if app.deep_link().is_registered(SCHEME).unwrap_or(false) {
-        return None;
-    }
-    if !other_app_has_scheme() {
-        return None;
-    }
-    let dir = config_dir(&app).ok()?;
-    if said_path(&dir).is_file() {
-        return None;
-    }
-    let notice = notice_path(&dir);
-    if !notice.is_file() {
-        note_other_owner(&app);
-    }
-    if notice.is_file() {
-        let _ = std::fs::rename(&notice, said_path(&dir));
-        return Some(DOWNLOAD_LINK_NOTICE.into());
-    }
-    None
+async fn download_link_notice(app: tauri::AppHandle) -> Option<String> {
+    run_blocking_or(None, move || {
+        if app.deep_link().is_registered(SCHEME).unwrap_or(false) {
+            return None;
+        }
+        if !other_app_has_scheme() {
+            return None;
+        }
+        let dir = config_dir(&app).ok()?;
+        if said_path(&dir).is_file() {
+            return None;
+        }
+        let notice = notice_path(&dir);
+        if !notice.is_file() {
+            note_other_owner(&app);
+        }
+        if notice.is_file() {
+            let _ = std::fs::rename(&notice, said_path(&dir));
+            return Some(DOWNLOAD_LINK_NOTICE.into());
+        }
+        None
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3646,7 +3764,10 @@ pub fn run() {
         .setup(|app| {
             app.manage(DownloadWatch(Mutex::new(None)));
             watch_downloads(app.handle());
-            prepare_download_link(app.handle());
+            let link_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                prepare_download_link(&link_handle);
+            });
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for url in urls {
                     spawn_link(app.handle().clone(), url.to_string());
