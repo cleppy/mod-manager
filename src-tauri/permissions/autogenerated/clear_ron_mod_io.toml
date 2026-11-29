@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clear-ron-mod-io"
+description = "Enables the clear_ron_mod_io command without any pre-configured scope."
+commands.allow = ["clear_ron_mod_io"]
+
+[[permission]]
+identifier = "deny-clear-ron-mod-io"
+description = "Denies the clear_ron_mod_io command without any pre-configured scope."
+commands.deny = ["clear_ron_mod_io"]

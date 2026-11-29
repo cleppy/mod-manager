@@ -13,6 +13,13 @@ type ModRow = {
   author: string | null;
   missing: string[];
   nexus_url: string | null;
+  kind?: string | null;
+};
+
+type RonStatus = {
+  mod_io_files: number;
+  ue4ss_installed: boolean;
+  loose_paks_in_root: string[];
 };
 
 type IncomingRow = {
@@ -500,6 +507,7 @@ function renderSettings(settings: Settings) {
     currentGameId === "darktide" ||
     currentGameId === "ready_or_not";
   must<HTMLButtonElement>("#auto-find").hidden = !canAutoFind;
+  must<HTMLButtonElement>("#open-mods-folder").hidden = !folderKnown();
 
   const removeBtn = must<HTMLButtonElement>("#remove-active-game");
   removeBtn.hidden = !active;
@@ -747,9 +755,12 @@ function createModCard(modName: string, listFault: HTMLElement): HTMLLIElement {
 
   const versionBadge = document.createElement("span");
   versionBadge.className = "meta-pill";
+  const kindChip = document.createElement("span");
+  kindChip.className = "kind-chip";
+  kindChip.hidden = true;
   const warnBadge = document.createElement("span");
   warnBadge.className = "warn-dot";
-  body.append(nameBtn, versionBadge, warnBadge);
+  body.append(nameBtn, kindChip, versionBadge, warnBadge);
 
   const actions = document.createElement("div");
   actions.className = "card-actions";
@@ -863,6 +874,28 @@ function updateModCard(
   const versionBadge = item.querySelector<HTMLElement>(".meta-pill")!;
   versionBadge.hidden = !row.version;
   versionBadge.textContent = row.version ? `v${row.version.replace(/^v/i, "")}` : "";
+
+  const kindChip = item.querySelector<HTMLElement>(".kind-chip")!;
+  kindChip.className = "kind-chip";
+  if (row.kind === "iostore") {
+    kindChip.hidden = false;
+    kindChip.textContent = "UE5 IoStore";
+    kindChip.classList.add("is-iostore");
+    kindChip.title = "Paired .pak + .utoc/.ucas container managed together";
+  } else if (row.kind === "fmod_bank") {
+    kindChip.hidden = false;
+    kindChip.textContent = "FMOD Audio";
+    kindChip.classList.add("is-bank");
+    kindChip.title = "FMOD sound bank with automatic vanilla backup & restore";
+  } else if (row.kind === "pak") {
+    kindChip.hidden = false;
+    kindChip.textContent = "PAK";
+    kindChip.title = "Unreal .pak archive";
+  } else {
+    kindChip.hidden = true;
+    kindChip.textContent = "";
+    kindChip.title = "";
+  }
 
   const warnBadge = item.querySelector<HTMLElement>(".warn-dot")!;
   warnBadge.hidden = row.missing.length === 0;
@@ -1125,6 +1158,34 @@ async function refreshIncoming() {
   }
 }
 
+function renderRonStatus(status?: RonStatus) {
+  const isRon = currentGameId === "ready_or_not" && folderKnown();
+  const ue4ssPill = must<HTMLElement>("#ue4ss-pill");
+  const modioBanner = must<HTMLElement>("#ron-modio-banner");
+  const looseBanner = must<HTMLElement>("#ron-loose-banner");
+
+  if (!isRon || !status) {
+    ue4ssPill.hidden = true;
+    modioBanner.hidden = true;
+    looseBanner.hidden = true;
+    return;
+  }
+
+  ue4ssPill.hidden = !status.ue4ss_installed;
+  modioBanner.hidden = status.mod_io_files === 0;
+  if (status.mod_io_files > 0) {
+    must<HTMLElement>("#ron-modio-text").textContent =
+      `${status.mod_io_files} file${status.mod_io_files === 1 ? "" : "s"} found in Paks/mod.io — leftover mod.io data often conflicts with Nexus mods and triggers Corrupted Data errors.`;
+  }
+
+  looseBanner.hidden = status.loose_paks_in_root.length === 0;
+  if (status.loose_paks_in_root.length > 0) {
+    const count = status.loose_paks_in_root.length;
+    must<HTMLElement>("#ron-loose-text").textContent =
+      `${count} user mod${count === 1 ? "" : "s"} sitting directly in Paks/ (${status.loose_paks_in_root.slice(0, 3).join(", ")}${count > 3 ? "…" : ""}). Move them into ~mods/ so Mod Manager can toggle and pack them safely.`;
+  }
+}
+
 async function refreshLists() {
   const generation = ++listsGeneration;
   const jobs = await Promise.allSettled([
@@ -1132,11 +1193,13 @@ async function refreshLists() {
     invoke<string>("patch_status"),
     invoke<Settings>("get_settings"),
     invoke<boolean>("api_key_stored"),
+    invoke<RonStatus>("ron_status"),
   ]);
   const mods = jobs[0].status === "fulfilled" ? jobs[0].value : undefined;
   const status = jobs[1].status === "fulfilled" ? jobs[1].value : undefined;
   const settings = jobs[2].status === "fulfilled" ? jobs[2].value : undefined;
   const stored = jobs[3].status === "fulfilled" ? jobs[3].value : undefined;
+  const ron = jobs[4].status === "fulfilled" ? jobs[4].value : undefined;
   const selectedGame = settings?.active_game ?? currentGameId;
   const dirs = await invoke<string[]>("game_dirs", { gameId: selectedGame }).catch(() => undefined);
   if (generation !== listsGeneration) return;
@@ -1159,6 +1222,7 @@ async function refreshLists() {
     renderFolderNotes();
   }
   renderStatsAndPatch(status);
+  renderRonStatus(ron);
 
   if (stored !== undefined) {
     const chip = must<HTMLElement>("#key-state");
@@ -1246,6 +1310,30 @@ function bind() {
 
   must<HTMLButtonElement>("#manual-find").addEventListener("click", browseAndSaveActiveGame);
   must<HTMLButtonElement>("#onboard-browse").addEventListener("click", browseAndSaveActiveGame);
+
+  must<HTMLButtonElement>("#open-mods-folder").addEventListener("click", () => {
+    void invoke("open_mods_folder").catch((err: unknown) => toast(message(err), "error"));
+  });
+
+  must<HTMLButtonElement>("#clear-ron-modio").addEventListener("click", () => {
+    void run(
+      async () => {
+        const removed = await invoke<number>("clear_ron_mod_io");
+        toast(`Cleared ${removed} file${removed === 1 ? "" : "s"} from Paks/mod.io.`, "success");
+      },
+      must("#mods-fault"),
+    );
+  });
+
+  must<HTMLButtonElement>("#migrate-ron-paks").addEventListener("click", () => {
+    void run(
+      async () => {
+        const moved = await invoke<number>("migrate_ron_root_paks");
+        toast(`Moved ${moved} mod${moved === 1 ? "" : "s"} into ~mods.`, "success");
+      },
+      must("#mods-fault"),
+    );
+  });
 
   must<HTMLInputElement>("#mod-search").addEventListener("input", (event) => {
     searchQuery = (event.target as HTMLInputElement).value;

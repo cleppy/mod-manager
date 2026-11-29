@@ -1384,6 +1384,30 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.kind-chip {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 660;
+  letter-spacing: 0.02em;
+}
+
+.kind-chip.is-iostore {
+  border-color: rgba(74, 222, 128, 0.34);
+  background: rgba(74, 222, 128, 0.1);
+  color: var(--green);
+}
+
+.kind-chip.is-bank {
+  border-color: var(--border-accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
 .warn-dot {
   flex: 0 0 auto;
   padding: 1px 7px;
@@ -2274,6 +2298,7 @@ button:disabled {
 
 :root[data-theme="ascii"] .status-pill,
 :root[data-theme="ascii"] .format-chip,
+:root[data-theme="ascii"] .kind-chip,
 :root[data-theme="ascii"] .pack-badge,
 :root[data-theme="ascii"] .meta-pill,
 :root[data-theme="ascii"] .kind-tag,

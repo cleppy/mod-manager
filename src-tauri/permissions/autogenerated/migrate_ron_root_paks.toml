@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-migrate-ron-root-paks"
+description = "Enables the migrate_ron_root_paks command without any pre-configured scope."
+commands.allow = ["migrate_ron_root_paks"]
+
+[[permission]]
+identifier = "deny-migrate-ron-root-paks"
+description = "Denies the migrate_ron_root_paks command without any pre-configured scope."
+commands.deny = ["migrate_ron_root_paks"]

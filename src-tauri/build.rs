@@ -31,6 +31,10 @@ fn main() {
             "export_pack",
             "import_pack",
             "set_theme",
+            "ron_status",
+            "clear_ron_mod_io",
+            "migrate_ron_root_paks",
+            "open_mods_folder",
         ]),
     ))
     .expect("failed to run tauri-build");

@@ -50,6 +50,15 @@ pub struct ModRow {
     pub author: Option<String>,
     pub missing: Vec<String>,
     pub nexus_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RonStatus {
+    pub mod_io_files: usize,
+    pub ue4ss_installed: bool,
+    pub loose_paks_in_root: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -273,9 +282,10 @@ fn plain_name(name: &str) -> Result<(), String> {
 }
 
 fn discover_game_dirs(game_id: &str, games: &[games::GameProfile]) -> Vec<PathBuf> {
-    let Some(folder) = games::steam_dir_name(game_id, games) else {
+    let folders = games::steam_dir_names(game_id, games);
+    if folders.is_empty() {
         return Vec::new();
-    };
+    }
     let mut libraries = Vec::new();
     for root in steam_roots() {
         for relative in ["steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"] {
@@ -286,7 +296,15 @@ fn discover_game_dirs(game_id: &str, games: &[games::GameProfile]) -> Vec<PathBu
             }
         }
     }
-    steam::dirs_for_folder(&libraries, &folder)
+    let mut found = Vec::new();
+    for folder in folders {
+        for dir in steam::dirs_for_folder(&libraries, &folder) {
+            if !found.iter().any(|existing| existing == &dir) {
+                found.push(dir);
+            }
+        }
+    }
+    found
 }
 
 fn steam_roots() -> Vec<PathBuf> {
@@ -385,7 +403,7 @@ fn upsert_game(
 fn game_is_running(game_dir: &Path, game_id: &str, games: &[games::GameProfile]) -> bool {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-    let expected_exe = games::executable(game_id, games);
+    let expected_exes = games::executables(game_id, games);
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -394,9 +412,9 @@ fn game_is_running(game_dir: &Path, game_id: &str, games: &[games::GameProfile])
     );
     for process in system.processes().values() {
         let name = process.name().to_string_lossy();
-        if expected_exe
-            .as_deref()
-            .is_some_and(|exe| name.eq_ignore_ascii_case(exe))
+        if expected_exes
+            .iter()
+            .any(|exe| name.eq_ignore_ascii_case(exe))
         {
             return true;
         }
@@ -855,18 +873,22 @@ fn list_darktide_mod_rows(game_dir: &Path, saved: &settings::Settings) -> Vec<Mo
         .collect()
 }
 
+fn has_iostore_companions(mods_dir: &Path, name: &str, enabled: bool) -> bool {
+    let suffix = if enabled { "" } else { ".disabled" };
+    ["utoc", "ucas"]
+        .iter()
+        .any(|ext| mods_dir.join(format!("{name}.{ext}{suffix}")).is_file())
+}
+
 fn list_pak_mod_rows(
     game_dir: &Path,
     adapter: &games::GameAdapter,
     saved: &settings::Settings,
 ) -> Vec<ModRow> {
     let mods_dir = adapter.mod_root(game_dir);
-    let Ok(entries) = std::fs::read_dir(&mods_dir) else {
-        return Vec::new();
-    };
-    let mut rows = entries
-        .flatten()
-        .filter_map(|entry| {
+    let mut rows = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&mods_dir) {
+        rows.extend(entries.flatten().filter_map(|entry| {
             if !entry.file_type().ok()?.is_file() {
                 return None;
             }
@@ -889,6 +911,11 @@ fn list_pak_mod_rows(
                 record.folder == name
                     && record.game.as_deref().unwrap_or(games::DARKTIDE) == adapter.id
             });
+            let kind = if has_iostore_companions(&mods_dir, name, enabled) {
+                "iostore"
+            } else {
+                "pak"
+            };
             Some(ModRow {
                 name: name.to_string(),
                 enabled,
@@ -898,11 +925,66 @@ fn list_pak_mod_rows(
                 nexus_url: record.and_then(|record| record.nexus_mod_id).map(|id| {
                     nexus::update_page_url_for_games(&adapter.id, id, &saved.games)
                 }),
+                kind: Some(kind.to_string()),
             })
-        })
-        .collect::<Vec<_>>();
+        }));
+    }
+
+    if adapter.id == games::READY_OR_NOT {
+        rows.extend(list_ron_fmod_bank_rows(game_dir, saved));
+    }
+
     rows.sort_by(|left, right| left.name.cmp(&right.name));
     rows
+}
+
+fn list_ron_fmod_bank_rows(game_dir: &Path, saved: &settings::Settings) -> Vec<ModRow> {
+    let desktop = games::ron_fmod_desktop_dir(game_dir);
+    let backup_dir = desktop.join(".modmanager-backup");
+    let disabled_dir = desktop.join(".modmanager-disabled");
+    let mut names = Vec::new();
+    for dir in [&backup_dir, &disabled_dir] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|k| k.is_file()) {
+                continue;
+            }
+            let filename = entry.file_name().to_string_lossy().into_owned();
+            if filename.starts_with('.') || !filename.to_ascii_lowercase().ends_with(".bank") {
+                continue;
+            }
+            if plain_name(&filename).is_ok()
+                && !names
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&filename))
+            {
+                names.push(filename);
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let enabled = !disabled_dir.join(&name).is_file() && desktop.join(&name).is_file();
+            let record = saved.mods.iter().find(|record| {
+                record.folder == name
+                    && record.game.as_deref().unwrap_or(games::DARKTIDE) == games::READY_OR_NOT
+            });
+            ModRow {
+                name,
+                enabled,
+                version: record.and_then(|record| record.version.clone()),
+                author: None,
+                missing: Vec::new(),
+                nexus_url: record.and_then(|record| record.nexus_mod_id).map(|id| {
+                    nexus::update_page_url_for_games(games::READY_OR_NOT, id, &saved.games)
+                }),
+                kind: Some("fmod_bank".to_string()),
+            }
+        })
+        .collect()
 }
 
 fn list_folder_mod_rows(
@@ -948,6 +1030,7 @@ fn list_folder_mod_rows(
                 nexus_url: record.and_then(|record| record.nexus_mod_id).map(|id| {
                     nexus::update_page_url_for_games(&adapter.id, id, &saved.games)
                 }),
+                kind: None,
             })
         })
         .collect::<Vec<_>>();
@@ -996,6 +1079,7 @@ fn mod_row(
         author,
         missing: install::missing_required(&required, installed),
         nexus_url,
+        kind: None,
     }
 }
 
@@ -1064,7 +1148,8 @@ fn install_archive_for_adapter(
         return Err("That archive tried to write outside the game folder.".into());
     }
     let names: Vec<String> = files.iter().map(|(name, _)| (*name).to_string()).collect();
-    let detected = archive::classify_for_format(&names, adapter.format);
+    let allow_banks = adapter.id == games::READY_OR_NOT;
+    let detected = archive::classify_for_format_with_options(&names, adapter.format, allow_banks);
     match adapter.format {
         games::ModFormat::UnrealPak => {
             return install_pak_archive(adapter, game_dir, files, &detected, only);
@@ -1122,6 +1207,39 @@ fn install_archive_for_adapter(
     Ok(())
 }
 
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "Invalid destination path.".to_string())?;
+    std::fs::create_dir_all(parent).map_err(public_error)?;
+    let filename = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("modfile");
+    let temp = parent.join(format!(".{filename}.installing"));
+    let backup = parent.join(format!(".{filename}.backup"));
+    std::fs::write(&temp, bytes).map_err(public_error)?;
+    let had_old = dest.exists();
+    if had_old {
+        let _ = std::fs::remove_file(&backup);
+        if let Err(err) = std::fs::rename(dest, &backup) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(public_error(err));
+        }
+    }
+    if let Err(err) = std::fs::rename(&temp, dest) {
+        let _ = std::fs::remove_file(&temp);
+        if had_old {
+            let _ = std::fs::rename(&backup, dest);
+        }
+        return Err(public_error(err));
+    }
+    if had_old {
+        let _ = std::fs::remove_file(backup);
+    }
+    Ok(())
+}
+
 fn install_pak_archive(
     adapter: &games::GameAdapter,
     game_dir: &Path,
@@ -1133,12 +1251,29 @@ fn install_pak_archive(
     let paks: Vec<_> = detected
         .iter()
         .filter_map(|item| match item {
-            archive::Detected::Pak { name, path } => Some((name, path)),
+            archive::Detected::Pak {
+                name,
+                path,
+                companions,
+            } => Some((name, path, companions)),
             _ => None,
         })
-        .filter(|(name, _)| only.is_none() || only == Some(name.as_str()))
+        .filter(|(name, _, _)| only.is_none() || only == Some(name.as_str()))
         .collect();
-    if paks.is_empty() {
+    let banks: Vec<_> = if adapter.id == games::READY_OR_NOT {
+        detected
+            .iter()
+            .filter_map(|item| match item {
+                archive::Detected::Bank { name, path } => Some((name, path)),
+                _ => None,
+            })
+            .filter(|(name, _)| only.is_none() || only == Some(name.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if paks.is_empty() && banks.is_empty() {
         return Err(if only.is_some() {
             "Could not install that mod."
         } else {
@@ -1146,41 +1281,80 @@ fn install_pak_archive(
         }
         .into());
     }
-    std::fs::create_dir_all(&mods_dir).map_err(public_error)?;
-    for (name, archive_path) in paks {
-        plain_name(name)?;
-        let bytes = files
-            .iter()
-            .find(|(path, _)| path.replace('\\', "/") == archive_path.as_str())
-            .map(|(_, bytes)| *bytes)
-            .ok_or_else(|| "Could not read that mod.".to_string())?;
-        let enabled = mods_dir.join(format!("{name}.pak"));
-        let disabled = mods_dir.join(format!("{name}.pak.disabled"));
-        let dest = if disabled.is_file() {
-            disabled
-        } else {
-            enabled
-        };
-        let temp = mods_dir.join(format!(".{name}.pak.installing"));
-        let backup = mods_dir.join(format!(".{name}.pak.backup"));
-        std::fs::write(&temp, bytes).map_err(public_error)?;
-        let had_old = dest.exists();
-        if had_old {
-            let _ = std::fs::remove_file(&backup);
-            if let Err(err) = std::fs::rename(&dest, &backup) {
-                let _ = std::fs::remove_file(&temp);
-                return Err(public_error(err));
+
+    if !paks.is_empty() {
+        std::fs::create_dir_all(&mods_dir).map_err(public_error)?;
+        for (name, archive_path, companions) in paks {
+            plain_name(name)?;
+            let bytes = files
+                .iter()
+                .find(|(path, _)| path.replace('\\', "/") == archive_path.as_str())
+                .map(|(_, bytes)| *bytes)
+                .ok_or_else(|| "Could not read that mod.".to_string())?;
+            let is_disabled = mods_dir.join(format!("{name}.pak.disabled")).is_file();
+            let suffix = if is_disabled { ".disabled" } else { "" };
+            let dest = mods_dir.join(format!("{name}.pak{suffix}"));
+            atomic_write_file(&dest, bytes)?;
+
+            let mut installed_exts = Vec::new();
+            for comp_path in companions {
+                let Some(ext) = comp_path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())
+                else {
+                    continue;
+                };
+                if !archive::PAK_COMPANION_EXTS.contains(&ext.as_str()) {
+                    continue;
+                }
+                let Some(comp_bytes) = files
+                    .iter()
+                    .find(|(path, _)| path.replace('\\', "/") == comp_path.as_str())
+                    .map(|(_, bytes)| *bytes)
+                else {
+                    continue;
+                };
+                let comp_dest = mods_dir.join(format!("{name}.{ext}{suffix}"));
+                atomic_write_file(&comp_dest, comp_bytes)?;
+                installed_exts.push(ext);
+            }
+            for ext in archive::PAK_COMPANION_EXTS {
+                if installed_exts.iter().any(|e| e == ext) {
+                    continue;
+                }
+                for stale in [
+                    mods_dir.join(format!("{name}.{ext}")),
+                    mods_dir.join(format!("{name}.{ext}.disabled")),
+                ] {
+                    if stale.is_file() {
+                        let _ = std::fs::remove_file(stale);
+                    }
+                }
             }
         }
-        if let Err(err) = std::fs::rename(&temp, &dest) {
-            let _ = std::fs::remove_file(&temp);
-            if had_old {
-                let _ = std::fs::rename(&backup, &dest);
+    }
+
+    if !banks.is_empty() {
+        let desktop = games::ron_fmod_desktop_dir(game_dir);
+        let backup_dir = desktop.join(".modmanager-backup");
+        let disabled_dir = desktop.join(".modmanager-disabled");
+        std::fs::create_dir_all(&desktop).map_err(public_error)?;
+        std::fs::create_dir_all(&backup_dir).map_err(public_error)?;
+        for (name, archive_path) in banks {
+            plain_name(name)?;
+            let bytes = files
+                .iter()
+                .find(|(path, _)| path.replace('\\', "/") == archive_path.as_str())
+                .map(|(_, bytes)| *bytes)
+                .ok_or_else(|| "Could not read that audio mod.".to_string())?;
+            let live = desktop.join(name);
+            let orig_backup = backup_dir.join(name);
+            if live.is_file() && !orig_backup.is_file() {
+                std::fs::copy(&live, &orig_backup).map_err(public_error)?;
             }
-            return Err(public_error(err));
-        }
-        if had_old {
-            let _ = std::fs::remove_file(backup);
+            if disabled_dir.join(name).is_file() {
+                atomic_write_file(&disabled_dir.join(name), bytes)?;
+            } else {
+                atomic_write_file(&live, bytes)?;
+            }
         }
     }
     Ok(())
@@ -1238,6 +1412,20 @@ fn install_folder_archive(
 }
 
 fn read_archive(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pak"))
+    {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Could not read that download.".to_string())?
+            .to_string();
+        let bytes =
+            std::fs::read(path).map_err(|_| "Could not read that download.".to_string())?;
+        return Ok(vec![(filename, bytes)]);
+    }
     if path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -1685,6 +1873,105 @@ fn list_mods(app: tauri::AppHandle) -> Vec<ModRow> {
     list_mod_rows(&game_dir, &saved)
 }
 
+fn toggle_pak_mod(mods: &Path, name: &str, enabled: bool) -> Result<(), String> {
+    let mut pairs = Vec::new();
+    let main_from = mods.join(if enabled {
+        format!("{name}.pak.disabled")
+    } else {
+        format!("{name}.pak")
+    });
+    let main_to = mods.join(if enabled {
+        format!("{name}.pak")
+    } else {
+        format!("{name}.pak.disabled")
+    });
+    pairs.push((main_from, main_to));
+    for ext in archive::PAK_COMPANION_EXTS {
+        let from = mods.join(if enabled {
+            format!("{name}.{ext}.disabled")
+        } else {
+            format!("{name}.{ext}")
+        });
+        let to = mods.join(if enabled {
+            format!("{name}.{ext}")
+        } else {
+            format!("{name}.{ext}.disabled")
+        });
+        if from.is_file() {
+            pairs.push((from, to));
+        }
+    }
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (from, to) in pairs {
+        if let Err(_) = std::fs::rename(&from, &to) {
+            for (orig_from, orig_to) in done.into_iter().rev() {
+                let _ = std::fs::rename(orig_to, orig_from);
+            }
+            return Err("Could not update that mod.".into());
+        }
+        done.push((from, to));
+    }
+    Ok(())
+}
+
+fn toggle_ron_bank_mod(game_dir: &Path, name: &str, enabled: bool) -> Result<(), String> {
+    let desktop = games::ron_fmod_desktop_dir(game_dir);
+    let backup = desktop.join(".modmanager-backup").join(name);
+    let disabled_dir = desktop.join(".modmanager-disabled");
+    let disabled = disabled_dir.join(name);
+    let live = desktop.join(name);
+    if enabled {
+        if !disabled.is_file() {
+            return Err("Could not enable that audio mod.".into());
+        }
+        std::fs::rename(&disabled, &live).map_err(|_| "Could not update that mod.".to_string())
+    } else {
+        if !live.is_file() {
+            return Err("Could not disable that audio mod.".into());
+        }
+        std::fs::create_dir_all(&disabled_dir).map_err(public_error)?;
+        std::fs::rename(&live, &disabled).map_err(|_| "Could not update that mod.".to_string())?;
+        if backup.is_file() {
+            let _ = std::fs::copy(&backup, &live);
+        }
+        Ok(())
+    }
+}
+
+fn remove_pak_mod_files(mods: &Path, name: &str) -> Result<(), String> {
+    let mut candidates = vec![
+        mods.join(format!("{name}.pak")),
+        mods.join(format!("{name}.pak.disabled")),
+    ];
+    for ext in archive::PAK_COMPANION_EXTS {
+        candidates.push(mods.join(format!("{name}.{ext}")));
+        candidates.push(mods.join(format!("{name}.{ext}.disabled")));
+    }
+    for path in candidates {
+        if path.is_file() {
+            std::fs::remove_file(path).map_err(public_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_ron_bank_mod(game_dir: &Path, name: &str) -> Result<(), String> {
+    let desktop = games::ron_fmod_desktop_dir(game_dir);
+    let backup = desktop.join(".modmanager-backup").join(name);
+    let disabled = desktop.join(".modmanager-disabled").join(name);
+    let live = desktop.join(name);
+    if disabled.is_file() {
+        let _ = std::fs::remove_file(&disabled);
+    }
+    if backup.is_file() {
+        std::fs::copy(&backup, &live).map_err(public_error)?;
+        std::fs::remove_file(&backup).map_err(public_error)?;
+    } else if live.is_file() {
+        std::fs::remove_file(&live).map_err(public_error)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn set_enabled(app: tauri::AppHandle, name: String, enabled: bool) -> Result<(), String> {
     plain_name(&name)?;
@@ -1693,18 +1980,10 @@ fn set_enabled(app: tauri::AppHandle, name: String, enabled: bool) -> Result<(),
     let adapter = active_adapter(&saved);
     match adapter.format {
         games::ModFormat::UnrealPak => {
-            let mods = adapter.mod_root(&game_dir);
-            let from = mods.join(if enabled {
-                format!("{name}.pak.disabled")
-            } else {
-                format!("{name}.pak")
-            });
-            let to = mods.join(if enabled {
-                format!("{name}.pak")
-            } else {
-                format!("{name}.pak.disabled")
-            });
-            std::fs::rename(from, to).map_err(|_| "Could not update that mod.".to_string())
+            if adapter.id == games::READY_OR_NOT && name.to_ascii_lowercase().ends_with(".bank") {
+                return toggle_ron_bank_mod(&game_dir, &name, enabled);
+            }
+            toggle_pak_mod(&adapter.mod_root(&game_dir), &name, enabled)
         }
         games::ModFormat::FolderMods => {
             let mods = adapter.mod_root(&game_dir);
@@ -1754,14 +2033,10 @@ fn remove_mod(app: tauri::AppHandle, name: String) -> Result<(), String> {
     let adapter = active_adapter(&saved);
     match adapter.format {
         games::ModFormat::UnrealPak => {
-            let mods = adapter.mod_root(&game_dir);
-            for path in [
-                mods.join(format!("{name}.pak")),
-                mods.join(format!("{name}.pak.disabled")),
-            ] {
-                if path.is_file() {
-                    std::fs::remove_file(path).map_err(public_error)?;
-                }
+            if adapter.id == games::READY_OR_NOT && name.to_ascii_lowercase().ends_with(".bank") {
+                remove_ron_bank_mod(&game_dir, &name)?;
+            } else {
+                remove_pak_mod_files(&adapter.mod_root(&game_dir), &name)?;
             }
         }
         games::ModFormat::FolderMods => {
@@ -1800,7 +2075,8 @@ fn incoming(app: tauri::AppHandle) -> Vec<IncomingRow> {
         .map(incoming::download_entries)
         .unwrap_or_default();
     let skipped = skips_for_game(&saved.skipped, &adapter.id);
-    let mut rows = incoming::collect_incoming_for_format(&scanned, &skipped, adapter.format);
+    let allow_banks = adapter.id == games::READY_OR_NOT;
+    let mut rows = incoming::collect_incoming_for_game(&scanned, &skipped, adapter.format, allow_banks);
     if let Ok(cache) = cache_dir(&app) {
         rows.extend(cached_incoming(&cache, &skipped, &adapter.id));
     }
@@ -1874,7 +2150,8 @@ fn confirm_install(app: tauri::AppHandle, id: String) -> Result<(), String> {
         .or_else(|| read_cached_row(&cache, &archive_key))
         .or_else(|| cached_row_for_hash(&cache, &archive_key));
     let names: Vec<String> = refs.iter().map(|(name, _)| (*name).to_string()).collect();
-    let detected = archive::classify_for_format(&names, adapter.format);
+    let allow_banks = adapter.id == games::READY_OR_NOT;
+    let detected = archive::classify_for_format_with_options(&names, adapter.format, allow_banks);
     if adapter.supports_patch
         && detected
             .iter()
@@ -1919,6 +2196,7 @@ fn installed_names(detected: &[archive::Detected], only: Option<&str>) -> Vec<St
         .filter_map(|item| match item {
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
+            | archive::Detected::Bank { name, .. }
             | archive::Detected::Folder { name, .. } => Some(name.clone()),
             _ => None,
         })
@@ -2319,7 +2597,8 @@ async fn handle_nxm(app: tauri::AppHandle, url: String) -> Result<(), String> {
     ));
     let id = save_download(&app, &url, &transfer_label, response, &file_path).await?;
     let file_path = align_archive_extension(&file_path)?;
-    let (detected, label, kind, installable) = classify_saved(&file_path, format);
+    let (detected, label, kind, installable) =
+        classify_saved(&file_path, format, game_id == games::READY_OR_NOT);
     let final_label = label.clone();
     cache_download_rows(
         &cache,
@@ -2353,6 +2632,8 @@ fn extension_from_name(name: &str) -> Option<&'static str> {
         Some("7z")
     } else if ext.eq_ignore_ascii_case("zip") {
         Some("zip")
+    } else if ext.eq_ignore_ascii_case("pak") {
+        Some("pak")
     } else {
         None
     }
@@ -2420,6 +2701,7 @@ fn align_archive_extension(path: &Path) -> Result<PathBuf, String> {
 fn classify_saved(
     path: &Path,
     format: games::ModFormat,
+    allow_fmod_banks: bool,
 ) -> (Vec<archive::Detected>, String, String, bool) {
     let name = path
         .file_name()
@@ -2436,7 +2718,7 @@ fn classify_saved(
     let names: Vec<String> = read_archive(path)
         .map(|files| files.into_iter().map(|(entry, _)| entry).collect())
         .unwrap_or_default();
-    let detected = archive::classify_for_format(&names, format);
+    let detected = archive::classify_for_format_with_options(&names, format, allow_fmod_banks);
     let (label, kind, installable) = incoming_label(&detected, path);
     (detected, label, kind, installable)
 }
@@ -2456,6 +2738,7 @@ fn cache_download_rows(
         .filter_map(|item| match item {
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
+            | archive::Detected::Bank { name, .. }
             | archive::Detected::Folder { name, .. } => Some(name.as_str()),
             _ => None,
         })
@@ -2576,6 +2859,7 @@ fn incoming_label(detected: &[archive::Detected], path: &Path) -> (String, Strin
         match item {
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
+            | archive::Detected::Bank { name, .. }
             | archive::Detected::Folder { name, .. } => {
                 return (name.clone(), "mod".into(), true);
             }
@@ -2615,6 +2899,171 @@ fn auto_find_game(app: tauri::AppHandle, game_id: String) -> Result<Vec<String>,
         add_game(app, game_id, found[0].clone())?;
     }
     Ok(found)
+}
+
+fn count_files_recursive(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            total += count_files_recursive(&entry.path());
+        } else if kind.is_file() {
+            total += 1;
+        }
+    }
+    total
+}
+
+fn is_ron_loose_user_pak(filename: &str) -> Option<String> {
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".pak") {
+        return None;
+    }
+    let stem = &filename[..filename.len() - 4];
+    if stem.is_empty() || stem.starts_with('.') {
+        return None;
+    }
+    let stem_lower = stem.to_ascii_lowercase();
+    // Never touch Ready or Not vanilla game archives (e.g. pakchunk0-Windows.pak, ReadyOrNot-Windows.pak).
+    let is_vanilla = stem_lower.contains("-windows")
+        || stem_lower.starts_with("readyornot")
+        || stem_lower == "global";
+    if is_vanilla {
+        return None;
+    }
+    if stem_lower.ends_with("_p") || stem_lower.starts_with("pakchunk99") {
+        return plain_name(stem).ok().map(|_| stem.to_string());
+    }
+    None
+}
+
+fn inspect_ron_status(game_dir: &Path) -> RonStatus {
+    let mod_io_dir = games::ron_mod_io_dir(game_dir);
+    let mod_io_files = if mod_io_dir.is_dir() {
+        count_files_recursive(&mod_io_dir)
+    } else {
+        0
+    };
+    let win64 = games::ron_win64_dir(game_dir);
+    let ue4ss_installed = win64.join("ue4ss").is_dir() && win64.join("dwmapi.dll").is_file();
+
+    let mut loose_paks_in_root = Vec::new();
+    let paks_dir = games::pak_folder(game_dir);
+    if let Ok(entries) = std::fs::read_dir(&paks_dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|k| k.is_file()) {
+                continue;
+            }
+            let filename = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = is_ron_loose_user_pak(&filename) {
+                loose_paks_in_root.push(stem);
+            }
+        }
+    }
+    loose_paks_in_root.sort();
+    RonStatus {
+        mod_io_files,
+        ue4ss_installed,
+        loose_paks_in_root,
+    }
+}
+
+fn clear_ron_mod_io_in(game_dir: &Path) -> Result<usize, String> {
+    let mod_io_dir = games::ron_mod_io_dir(game_dir);
+    if !mod_io_dir.is_dir() {
+        return Ok(0);
+    }
+    if !path_contained(&games::pak_folder(game_dir), &mod_io_dir) {
+        return Err("Refusing to modify a folder outside Ready or Not Paks.".into());
+    }
+    let count = count_files_recursive(&mod_io_dir);
+    std::fs::remove_dir_all(&mod_io_dir).map_err(public_error)?;
+    Ok(count)
+}
+
+fn migrate_ron_root_paks_in(game_dir: &Path) -> Result<usize, String> {
+    let paks_dir = games::pak_folder(game_dir);
+    let mods_dir = paks_dir.join("~mods");
+    let status = inspect_ron_status(game_dir);
+    if status.loose_paks_in_root.is_empty() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(&mods_dir).map_err(public_error)?;
+    let mut moved = 0usize;
+    for stem in status.loose_paks_in_root {
+        let src_pak = paks_dir.join(format!("{stem}.pak"));
+        let dst_pak = mods_dir.join(format!("{stem}.pak"));
+        if !src_pak.is_file() {
+            continue;
+        }
+        if dst_pak.exists() {
+            let _ = std::fs::remove_file(&dst_pak);
+        }
+        std::fs::rename(&src_pak, &dst_pak).map_err(public_error)?;
+        for ext in archive::PAK_COMPANION_EXTS {
+            let src_comp = paks_dir.join(format!("{stem}.{ext}"));
+            if src_comp.is_file() {
+                let dst_comp = mods_dir.join(format!("{stem}.{ext}"));
+                if dst_comp.exists() {
+                    let _ = std::fs::remove_file(&dst_comp);
+                }
+                let _ = std::fs::rename(&src_comp, &dst_comp);
+            }
+        }
+        moved += 1;
+    }
+    Ok(moved)
+}
+
+#[tauri::command]
+fn ron_status(app: tauri::AppHandle) -> RonStatus {
+    let Ok(saved) = load_settings(&app) else {
+        return RonStatus::default();
+    };
+    if active_game_id(&saved) != games::READY_OR_NOT {
+        return RonStatus::default();
+    }
+    let Ok(game_dir) = resolve_game_dir(&saved) else {
+        return RonStatus::default();
+    };
+    inspect_ron_status(&game_dir)
+}
+
+#[tauri::command]
+fn clear_ron_mod_io(app: tauri::AppHandle) -> Result<usize, String> {
+    let saved = load_settings(&app)?;
+    if active_game_id(&saved) != games::READY_OR_NOT {
+        return Err("mod.io cleanup is only available for Ready or Not.".into());
+    }
+    let game_dir = require_stopped(&app)?;
+    clear_ron_mod_io_in(&game_dir)
+}
+
+#[tauri::command]
+fn migrate_ron_root_paks(app: tauri::AppHandle) -> Result<usize, String> {
+    let saved = load_settings(&app)?;
+    if active_game_id(&saved) != games::READY_OR_NOT {
+        return Err("This action is only available for Ready or Not.".into());
+    }
+    let game_dir = require_stopped(&app)?;
+    migrate_ron_root_paks_in(&game_dir)
+}
+
+#[tauri::command]
+fn open_mods_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let saved = load_settings(&app)?;
+    let adapter = active_adapter(&saved);
+    let game_dir = resolve_game_dir(&saved)?;
+    let dir = adapter.mod_root(&game_dir);
+    std::fs::create_dir_all(&dir).map_err(public_error)?;
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|_| "Could not open the mods folder.".to_string())
 }
 
 #[tauri::command]
@@ -2680,12 +3129,14 @@ fn import_pack(app: tauri::AppHandle, path: String) -> Result<(), String> {
         return Err("That pack tried to write outside the game folder.".into());
     }
     let names: Vec<String> = files.iter().map(|(name, _)| name.clone()).collect();
-    let detected = archive::classify_for_format(&names, adapter.format);
+    let allow_banks = adapter.id == games::READY_OR_NOT;
+    let detected = archive::classify_for_format_with_options(&names, adapter.format, allow_banks);
     let mods: HashSet<String> = detected
         .iter()
         .filter_map(|item| match item {
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
+            | archive::Detected::Bank { name, .. }
             | archive::Detected::Folder { name, .. } => Some(name.clone()),
             _ => None,
         })
@@ -2979,7 +3430,11 @@ pub fn run() {
             set_pack,
             export_pack,
             import_pack,
-            set_theme
+            set_theme,
+            ron_status,
+            clear_ron_mod_io,
+            migrate_ron_root_paks,
+            open_mods_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -3264,6 +3719,105 @@ mod tests {
         assert!(listed[0].enabled);
         assert_eq!(listed[0].version.as_deref(), Some("2.1.0"));
         assert_eq!(listed[0].author.as_deref(), Some("Ada"));
+    }
+
+    #[test]
+    fn ready_or_not_iostore_fmod_banks_mod_io_and_root_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("ReadyOrNot");
+        let paks = games::pak_folder(&game);
+        let mods = paks.join("~mods");
+        let fmod = games::ron_fmod_desktop_dir(&game);
+        let mod_io = games::ron_mod_io_dir(&game);
+        let win64 = games::ron_win64_dir(&game);
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&fmod).unwrap();
+        std::fs::create_dir_all(&mod_io).unwrap();
+        std::fs::create_dir_all(win64.join("ue4ss")).unwrap();
+        std::fs::write(win64.join("dwmapi.dll"), b"ue4ss").unwrap();
+
+        // 1. Vanilla files & conflicting mod.io + loose root mod pak
+        std::fs::write(paks.join("pakchunk0-Windows.pak"), b"vanilla-base").unwrap();
+        std::fs::write(paks.join("Gunfighter_P.pak"), b"loose-pak").unwrap();
+        std::fs::write(paks.join("Gunfighter_P.utoc"), b"loose-utoc").unwrap();
+        std::fs::write(mod_io.join("ghost.pak"), b"conflict").unwrap();
+        std::fs::write(fmod.join("Weapons.bank"), b"vanilla-sound").unwrap();
+
+        let status = inspect_ron_status(&game);
+        assert_eq!(status.mod_io_files, 1);
+        assert!(status.ue4ss_installed);
+        assert_eq!(status.loose_paks_in_root, vec!["Gunfighter_P".to_string()]);
+
+        // Clear mod.io and migrate loose paks without touching vanilla pakchunk0-Windows.pak
+        assert_eq!(clear_ron_mod_io_in(&game).unwrap(), 1);
+        assert!(!mod_io.exists());
+        assert_eq!(migrate_ron_root_paks_in(&game).unwrap(), 1);
+        assert!(paks.join("pakchunk0-Windows.pak").is_file());
+        assert!(mods.join("Gunfighter_P.pak").is_file());
+        assert!(mods.join("Gunfighter_P.utoc").is_file());
+
+        // 2. UE5 IoStore install + toggle + remove keeps .utoc/.ucas in lockstep
+        let adapter = games::builtin_adapter(games::READY_OR_NOT).unwrap();
+        install_archive_for_adapter(
+            &adapter,
+            &game,
+            &[
+                ("Visceral_P.pak", b"pak"),
+                ("Visceral_P.utoc", b"utoc"),
+                ("Visceral_P.ucas", b"ucas"),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+        let mut saved = empty_settings();
+        saved.active_game = Some(games::READY_OR_NOT.into());
+        saved.game_dir = Some(game.clone());
+        let rows = list_mod_rows(&game, &saved);
+        let visceral = rows.iter().find(|r| r.name == "Visceral_P").unwrap();
+        assert!(visceral.enabled);
+        assert_eq!(visceral.kind.as_deref(), Some("iostore"));
+
+        toggle_pak_mod(&mods, "Visceral_P", false).unwrap();
+        assert!(mods.join("Visceral_P.pak.disabled").is_file());
+        assert!(mods.join("Visceral_P.utoc.disabled").is_file());
+        assert!(mods.join("Visceral_P.ucas.disabled").is_file());
+        assert!(!mods.join("Visceral_P.utoc").exists());
+
+        toggle_pak_mod(&mods, "Visceral_P", true).unwrap();
+        assert!(mods.join("Visceral_P.pak").is_file());
+        assert!(mods.join("Visceral_P.utoc").is_file());
+        assert!(mods.join("Visceral_P.ucas").is_file());
+
+        remove_pak_mod_files(&mods, "Visceral_P").unwrap();
+        assert!(!mods.join("Visceral_P.pak").exists());
+        assert!(!mods.join("Visceral_P.utoc").exists());
+        assert!(!mods.join("Visceral_P.ucas").exists());
+
+        // 3. FMOD .bank audio mod install -> disable restores vanilla -> enable -> remove restores vanilla
+        install_archive_for_adapter(
+            &adapter,
+            &game,
+            &[("AudioMod/Weapons.bank", b"modded-sound")],
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(fmod.join("Weapons.bank")).unwrap(), b"modded-sound");
+        let rows = list_mod_rows(&game, &saved);
+        let bank_row = rows.iter().find(|r| r.name == "Weapons.bank").unwrap();
+        assert!(bank_row.enabled);
+        assert_eq!(bank_row.kind.as_deref(), Some("fmod_bank"));
+
+        toggle_ron_bank_mod(&game, "Weapons.bank", false).unwrap();
+        assert_eq!(std::fs::read(fmod.join("Weapons.bank")).unwrap(), b"vanilla-sound");
+
+        toggle_ron_bank_mod(&game, "Weapons.bank", true).unwrap();
+        assert_eq!(std::fs::read(fmod.join("Weapons.bank")).unwrap(), b"modded-sound");
+
+        remove_ron_bank_mod(&game, "Weapons.bank").unwrap();
+        assert_eq!(std::fs::read(fmod.join("Weapons.bank")).unwrap(), b"vanilla-sound");
+        assert!(!fmod.join(".modmanager-backup").join("Weapons.bank").exists());
     }
 
     #[test]

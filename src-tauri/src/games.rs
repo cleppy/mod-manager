@@ -86,7 +86,7 @@ pub fn builtin_adapter(id: &str) -> Option<GameAdapter> {
             steam_app_id: Some(1_144_200),
             steam_dir_name: Some("Ready Or Not".to_string()),
             nexus_domain: Some("readyornot".to_string()),
-            executable: Some("ReadyOrNot-Win64-Shipping.exe".to_string()),
+            executable: Some("ReadyOrNotSteam-Win64-Shipping.exe".to_string()),
             supports_load_order: false,
             supports_patch: false,
         }),
@@ -198,8 +198,30 @@ pub fn validate_relative_mods_dir(mods_dir: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-pub fn steam_dir_name(id: &str, games: &[GameProfile]) -> Option<String> {
-    resolve_adapter(id, games).and_then(|a| a.steam_dir_name)
+pub fn steam_dir_names(id: &str, games: &[GameProfile]) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(primary) = resolve_adapter(id, games).and_then(|a| a.steam_dir_name) {
+        names.push(primary);
+    }
+    if id == READY_OR_NOT && !names.iter().any(|n| n.eq_ignore_ascii_case("ReadyOrNot")) {
+        names.push("ReadyOrNot".to_string());
+    }
+    names
+}
+
+pub fn executables(id: &str, games: &[GameProfile]) -> Vec<String> {
+    let mut exes = Vec::new();
+    if let Some(primary) = resolve_adapter(id, games).and_then(|a| a.executable) {
+        exes.push(primary);
+    }
+    if id == READY_OR_NOT {
+        for alt in ["ReadyOrNot-Win64-Shipping.exe", "ReadyOrNot.exe"] {
+            if !exes.iter().any(|e| e.eq_ignore_ascii_case(alt)) {
+                exes.push(alt.to_string());
+            }
+        }
+    }
+    exes
 }
 
 pub fn nexus_domain(id: &str, games: &[GameProfile]) -> Option<String> {
@@ -225,16 +247,31 @@ pub fn from_nexus_domain(domain: &str, games: &[GameProfile]) -> Option<String> 
         .map(|g| g.id.clone())
 }
 
-pub fn executable(id: &str, games: &[GameProfile]) -> Option<String> {
-    resolve_adapter(id, games).and_then(|a| a.executable)
-}
-
 pub fn launch_url(id: &str, games: &[GameProfile]) -> Option<String> {
     resolve_adapter(id, games).and_then(|a| a.launch_url())
 }
 
 pub fn pak_folder(game_dir: &Path) -> PathBuf {
     game_dir.join("ReadyOrNot").join("Content").join("Paks")
+}
+
+pub fn ron_fmod_desktop_dir(game_dir: &Path) -> PathBuf {
+    game_dir
+        .join("ReadyOrNot")
+        .join("Content")
+        .join("FMOD")
+        .join("Desktop")
+}
+
+pub fn ron_mod_io_dir(game_dir: &Path) -> PathBuf {
+    pak_folder(game_dir).join("mod.io")
+}
+
+pub fn ron_win64_dir(game_dir: &Path) -> PathBuf {
+    game_dir
+        .join("ReadyOrNot")
+        .join("Binaries")
+        .join("Win64")
 }
 
 #[cfg(test)]

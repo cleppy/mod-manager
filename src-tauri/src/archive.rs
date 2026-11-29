@@ -1,41 +1,78 @@
 use crate::games::ModFormat;
 
+pub const PAK_COMPANION_EXTS: [&str; 3] = ["utoc", "ucas", "sig"];
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Detected {
-    Mod { name: String, root: String },
-    Pak { name: String, path: String },
-    Folder { name: String, root: String },
+    Mod {
+        name: String,
+        root: String,
+    },
+    Pak {
+        name: String,
+        path: String,
+        companions: Vec<String>,
+    },
+    Bank {
+        name: String,
+        path: String,
+    },
+    Folder {
+        name: String,
+        root: String,
+    },
     Loader,
     Unknown,
 }
 
+#[cfg(test)]
 pub fn classify_for_format(entries: &[String], format: ModFormat) -> Vec<Detected> {
+    classify_for_format_with_options(entries, format, false)
+}
+
+pub fn classify_for_format_with_options(
+    entries: &[String],
+    format: ModFormat,
+    allow_fmod_banks: bool,
+) -> Vec<Detected> {
     match format {
         ModFormat::DarktideLua => classify(entries),
-        ModFormat::UnrealPak => classify_paks(entries),
+        ModFormat::UnrealPak => classify_paks(entries, allow_fmod_banks),
         ModFormat::FolderMods => classify_folders(entries),
     }
 }
 
-fn classify_paks(entries: &[String]) -> Vec<Detected> {
-    let candidates: Vec<(String, String)> = entries
+fn split_dir_stem_ext(normalized: &str) -> Option<(&str, &str, &str)> {
+    let (dir, file) = match normalized.rsplit_once('/') {
+        Some((dir, file)) => (dir, file),
+        None => ("", normalized),
+    };
+    let (stem, ext) = file.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some((dir, stem, ext))
+}
+
+fn classify_paks(entries: &[String], allow_fmod_banks: bool) -> Vec<Detected> {
+    let normalized: Vec<String> = entries.iter().map(|entry| normalize(entry)).collect();
+    let candidates: Vec<(String, String, String)> = normalized
         .iter()
-        .map(|entry| normalize(entry))
         .filter_map(|path| {
-            let file = path.rsplit('/').next()?;
-            let (stem, extension) = file.rsplit_once('.')?;
-            if stem.is_empty() || !extension.eq_ignore_ascii_case("pak") {
+            let (dir, stem, ext) = split_dir_stem_ext(path)?;
+            if !ext.eq_ignore_ascii_case("pak") {
                 return None;
             }
-            Some((stem.to_string(), path))
+            Some((dir.to_string(), stem.to_string(), path.clone()))
         })
-        .collect::<Vec<_>>();
-    let paks = candidates
+        .collect();
+
+    let mut items: Vec<Detected> = candidates
         .iter()
-        .filter_map(|(stem, path)| {
+        .filter_map(|(dir, stem, path)| {
             let duplicate = candidates
                 .iter()
-                .filter(|(other, _)| other.eq_ignore_ascii_case(stem))
+                .filter(|(_, other, _)| other.eq_ignore_ascii_case(stem))
                 .count()
                 > 1;
             let raw = if duplicate {
@@ -44,16 +81,60 @@ fn classify_paks(entries: &[String]) -> Vec<Detected> {
                 stem
             };
             let name = safe_entry_name(raw);
-            (!name.is_empty()).then(|| Detected::Pak {
+            if name.is_empty() {
+                return None;
+            }
+            let companions: Vec<String> = normalized
+                .iter()
+                .filter(|candidate| {
+                    let Some((c_dir, c_stem, c_ext)) = split_dir_stem_ext(candidate) else {
+                        return false;
+                    };
+                    c_dir.eq_ignore_ascii_case(dir)
+                        && c_stem.eq_ignore_ascii_case(stem)
+                        && PAK_COMPANION_EXTS
+                            .iter()
+                            .any(|ext| c_ext.eq_ignore_ascii_case(ext))
+                })
+                .cloned()
+                .collect();
+            Some(Detected::Pak {
                 name,
                 path: path.clone(),
+                companions,
             })
         })
-        .collect::<Vec<_>>();
-    if paks.is_empty() {
+        .collect();
+
+    if allow_fmod_banks && items.is_empty() {
+        let mut seen_banks = Vec::new();
+        for path in &normalized {
+            let Some((_, stem, ext)) = split_dir_stem_ext(path) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("bank") {
+                continue;
+            }
+            let clean = safe_entry_name(stem);
+            if clean.is_empty()
+                || seen_banks
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&clean))
+            {
+                continue;
+            }
+            seen_banks.push(clean.clone());
+            items.push(Detected::Bank {
+                name: format!("{clean}.bank"),
+                path: path.clone(),
+            });
+        }
+    }
+
+    if items.is_empty() {
         vec![Detected::Unknown]
     } else {
-        paks
+        items
     }
 }
 
@@ -72,7 +153,11 @@ fn classify_folders(entries: &[String]) -> Vec<Detected> {
             continue;
         }
         let clean = safe_entry_name(top);
-        if clean.is_empty() || seen.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&clean)) {
+        if clean.is_empty()
+            || seen
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&clean))
+        {
             continue;
         }
         seen.push(clean.clone());
@@ -205,16 +290,38 @@ mod tests {
     }
 
     #[test]
-    fn classifies_paks_and_folder_mods() {
+    fn classifies_paks_iostore_companions_fmod_banks_and_folders() {
         let paks = classify_for_format(
-            &["pakchunk99-BetterAI.pak".into(), "readme.txt".into()],
+            &[
+                "ModDir/Gunfighter_P.pak".into(),
+                "ModDir/Gunfighter_P.utoc".into(),
+                "ModDir/Gunfighter_P.ucas".into(),
+                "readme.txt".into(),
+            ],
             ModFormat::UnrealPak,
         );
         assert_eq!(
             paks,
             vec![Detected::Pak {
-                name: "pakchunk99-BetterAI".into(),
-                path: "pakchunk99-BetterAI.pak".into(),
+                name: "Gunfighter_P".into(),
+                path: "ModDir/Gunfighter_P.pak".into(),
+                companions: vec![
+                    "ModDir/Gunfighter_P.utoc".into(),
+                    "ModDir/Gunfighter_P.ucas".into(),
+                ],
+            }]
+        );
+
+        let banks = classify_for_format_with_options(
+            &["Desktop/Weapons.bank".into(), "readme.txt".into()],
+            ModFormat::UnrealPak,
+            true,
+        );
+        assert_eq!(
+            banks,
+            vec![Detected::Bank {
+                name: "Weapons.bank".into(),
+                path: "Desktop/Weapons.bank".into(),
             }]
         );
 

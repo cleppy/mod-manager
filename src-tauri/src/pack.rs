@@ -31,12 +31,34 @@ pub fn write_pack_for_adapter(
         }
         match adapter.format {
             ModFormat::UnrealPak => {
+                if adapter.id == crate::games::READY_OR_NOT
+                    && name.to_ascii_lowercase().ends_with(".bank")
+                {
+                    let desktop = crate::games::ron_fmod_desktop_dir(game_dir);
+                    let active = desktop.join(name);
+                    let disabled = desktop.join(".modmanager-disabled").join(name);
+                    let src = if active.is_file() {
+                        active
+                    } else if disabled.is_file() {
+                        disabled
+                    } else {
+                        continue;
+                    };
+                    let bytes =
+                        std::fs::read(&src).map_err(|_| "Could not save the pack.".to_string())?;
+                    zip.start_file(name, options)
+                        .map_err(|_| "Could not save the pack.".to_string())?;
+                    zip.write_all(&bytes)
+                        .map_err(|_| "Could not save the pack.".to_string())?;
+                    wrote = true;
+                    continue;
+                }
                 let enabled = mods_root.join(format!("{name}.pak"));
                 let disabled = mods_root.join(format!("{name}.pak.disabled"));
-                let src = if enabled.is_file() {
-                    enabled
+                let (src, is_disabled) = if enabled.is_file() {
+                    (enabled, false)
                 } else if disabled.is_file() {
-                    disabled
+                    (disabled, true)
                 } else {
                     continue;
                 };
@@ -47,6 +69,31 @@ pub fn write_pack_for_adapter(
                 zip.write_all(&bytes)
                     .map_err(|_| "Could not save the pack.".to_string())?;
                 wrote = true;
+                for ext in crate::archive::PAK_COMPANION_EXTS {
+                    let companion = if is_disabled {
+                        mods_root.join(format!("{name}.{ext}.disabled"))
+                    } else {
+                        mods_root.join(format!("{name}.{ext}"))
+                    };
+                    let fallback = if is_disabled {
+                        mods_root.join(format!("{name}.{ext}"))
+                    } else {
+                        mods_root.join(format!("{name}.{ext}.disabled"))
+                    };
+                    let comp_src = if companion.is_file() {
+                        companion
+                    } else if fallback.is_file() {
+                        fallback
+                    } else {
+                        continue;
+                    };
+                    let comp_bytes = std::fs::read(&comp_src)
+                        .map_err(|_| "Could not save the pack.".to_string())?;
+                    zip.start_file(format!("{name}.{ext}"), options)
+                        .map_err(|_| "Could not save the pack.".to_string())?;
+                    zip.write_all(&comp_bytes)
+                        .map_err(|_| "Could not save the pack.".to_string())?;
+                }
             }
             ModFormat::DarktideLua | ModFormat::FolderMods => {
                 let enabled = mods_root.join(name);
@@ -156,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_or_not_pack_exports_enabled_and_disabled_paks() {
+    fn ready_or_not_pack_exports_enabled_and_disabled_paks_with_iostore_companions() {
         let root = tempfile::tempdir().unwrap();
         let game = root.path().join("ron");
         let paks = game
@@ -166,7 +213,10 @@ mod tests {
             .join("~mods");
         std::fs::create_dir_all(&paks).unwrap();
         std::fs::write(paks.join("pakchunk99-AI.pak"), b"ai-bytes").unwrap();
+        std::fs::write(paks.join("pakchunk99-AI.utoc"), b"ai-utoc").unwrap();
+        std::fs::write(paks.join("pakchunk99-AI.ucas"), b"ai-ucas").unwrap();
         std::fs::write(paks.join("pakchunk99-Audio.pak.disabled"), b"audio-bytes").unwrap();
+        std::fs::write(paks.join("pakchunk99-Audio.utoc.disabled"), b"audio-utoc").unwrap();
 
         let adapter = crate::games::builtin_adapter(crate::games::READY_OR_NOT).unwrap();
         let dest = root.path().join("out").join("ron-pack.zip");
@@ -183,6 +233,15 @@ mod tests {
         let names: Vec<String> = (0..archive.len())
             .map(|index| archive.by_index(index).unwrap().name().to_string())
             .collect();
-        assert_eq!(names, vec!["pakchunk99-AI.pak", "pakchunk99-Audio.pak"]);
+        assert_eq!(
+            names,
+            vec![
+                "pakchunk99-AI.pak",
+                "pakchunk99-AI.utoc",
+                "pakchunk99-AI.ucas",
+                "pakchunk99-Audio.pak",
+                "pakchunk99-Audio.utoc",
+            ]
+        );
     }
 }

@@ -36,6 +36,10 @@
     "allow-set-pack",
     "allow-export-pack",
     "allow-import-pack",
-    "allow-set-theme"
+    "allow-set-theme",
+    "allow-ron-status",
+    "allow-clear-ron-mod-io",
+    "allow-migrate-ron-root-paks",
+    "allow-open-mods-folder"
   ]
 }

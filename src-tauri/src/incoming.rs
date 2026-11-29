@@ -10,15 +10,22 @@ pub fn collect_incoming(
     entries_by_file: &[(String, Vec<String>, u64, String)],
     skipped: &[String],
 ) -> Vec<IncomingRow> {
-    collect_incoming_for_format(entries_by_file, skipped, ModFormat::DarktideLua)
+    collect_incoming_for_game(entries_by_file, skipped, ModFormat::DarktideLua, false)
 }
 
-pub fn collect_incoming_for_format(
+pub fn collect_incoming_for_game(
     entries_by_file: &[(String, Vec<String>, u64, String)],
     skipped: &[String],
     format: ModFormat,
+    allow_fmod_banks: bool,
 ) -> Vec<IncomingRow> {
-    offer_files(entries_by_file, skipped, seven_zip_on_path(), format)
+    offer_files(
+        entries_by_file,
+        skipped,
+        seven_zip_on_path(),
+        format,
+        allow_fmod_banks,
+    )
 }
 
 fn offer_files(
@@ -26,10 +33,14 @@ fn offer_files(
     skipped: &[String],
     seven_zip: bool,
     format: ModFormat,
+    allow_fmod_banks: bool,
 ) -> Vec<IncomingRow> {
     let mut rows = Vec::new();
     for (filename, entries, age_days, hash) in entries_by_file {
         if !settings::should_offer(*age_days, hash, skipped) {
+            continue;
+        }
+        if is_pak(filename) && format != ModFormat::UnrealPak {
             continue;
         }
         if is_seven_zip(filename) && !seven_zip {
@@ -44,7 +55,7 @@ fn offer_files(
         let mut found = rows_for(
             filename,
             hash,
-            &archive::classify_for_format(entries, format),
+            &archive::classify_for_format_with_options(entries, format, allow_fmod_banks),
         );
         found.retain(|row| !skipped.iter().any(|item| item == &row.id));
         rows.extend(found);
@@ -95,7 +106,7 @@ pub fn download_entries(dir: &Path) -> Vec<(String, Vec<String>, u64, String)> {
             continue;
         }
         let filename = entry.file_name().to_string_lossy().into_owned();
-        if !is_zip(&filename) && !is_seven_zip(&filename) {
+        if !is_zip(&filename) && !is_seven_zip(&filename) && !is_pak(&filename) {
             continue;
         }
         let path = entry.path();
@@ -121,8 +132,14 @@ fn is_seven_zip(filename: &str) -> bool {
     extension_is(filename, "7z")
 }
 
+fn is_pak(filename: &str) -> bool {
+    extension_is(filename, "pak")
+}
+
 fn archive_names(path: &Path, filename: &str) -> Vec<String> {
-    if is_seven_zip(filename) {
+    if is_pak(filename) {
+        vec![filename.to_string()]
+    } else if is_seven_zip(filename) {
         if seven_zip_on_path() {
             seven_zip_names(path)
         } else {
@@ -291,7 +308,11 @@ fn archive_event(result: &std::result::Result<notify::Event, notify::Error>) -> 
     event.paths.iter().any(|path| {
         path.extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("7z"))
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("zip")
+                    || ext.eq_ignore_ascii_case("7z")
+                    || ext.eq_ignore_ascii_case("pak")
+            })
     })
 }
 
@@ -308,6 +329,7 @@ fn rows_for(filename: &str, hash: &str, detected: &[archive::Detected]) -> Vec<I
         .map(|item| match item {
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
+            | archive::Detected::Bank { name, .. }
             | archive::Detected::Folder { name, .. } => IncomingRow {
                 id: mod_row_id(hash, name),
                 label: name.clone(),
@@ -436,6 +458,7 @@ mod tests {
             &[],
             false,
             ModFormat::DarktideLua,
+            false,
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "need a zip");
@@ -450,6 +473,7 @@ mod tests {
             &[],
             true,
             ModFormat::DarktideLua,
+            false,
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "Mod");
@@ -461,9 +485,27 @@ mod tests {
             &[],
             false,
             ModFormat::DarktideLua,
+            false,
         );
         assert_eq!(blocked[0].label, "need a zip");
         assert!(!blocked[0].installable);
+    }
+
+    #[test]
+    fn loose_pak_is_offered_for_unreal_games_only() {
+        let entries = vec![(
+            "Gunfighter_P.pak".into(),
+            vec!["Gunfighter_P.pak".into()],
+            1,
+            "hpak".into(),
+        )];
+        let ron = offer_files(&entries, &[], false, ModFormat::UnrealPak, true);
+        assert_eq!(ron.len(), 1);
+        assert_eq!(ron[0].label, "Gunfighter_P");
+        assert!(ron[0].installable);
+
+        let dt = offer_files(&entries, &[], false, ModFormat::DarktideLua, false);
+        assert!(dt.is_empty());
     }
 
     #[test]
@@ -495,7 +537,7 @@ mod tests {
 
         let entries = download_entries(root.path());
         assert!(entries.iter().all(|(name, _, _, _)| name != "old.zip"));
-        let items = offer_files(&entries, &[], false, ModFormat::DarktideLua);
+        let items = offer_files(&entries, &[], false, ModFormat::DarktideLua, false);
         assert_eq!(items.len(), 3);
         assert!(
             items

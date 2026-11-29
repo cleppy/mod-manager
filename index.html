@@ -93,6 +93,10 @@
                 <i id="patch-dot" class="dot" aria-hidden="true"></i>
                 <span id="patch-word" aria-live="polite">Patch: unknown</span>
               </span>
+              <span id="ue4ss-pill" class="status-pill" hidden>
+                <i class="dot dot-green" aria-hidden="true"></i>
+                <span>UE4SS: Detected</span>
+              </span>
               <span id="deps-pill" class="status-pill is-warn" hidden>
                 <i class="dot dot-warn" aria-hidden="true"></i>
                 <span id="deps-text">Missing deps</span>
@@ -104,6 +108,7 @@
             <div class="find-row">
               <button type="button" id="auto-find" class="ghost-btn">Auto find</button>
               <button type="button" id="manual-find" class="ghost-btn">Folder</button>
+              <button type="button" id="open-mods-folder" class="ghost-btn">Open mods folder</button>
               <button type="button" id="enable-patch" class="ghost-btn">Enable patch</button>
             </div>
             <p id="find-fault" class="fault" role="alert"></p>
@@ -140,6 +145,22 @@
                   <strong>Darktide Mod Framework (dmf) is missing</strong>
                   <p>Install the framework first so mods can load properly.</p>
                 </div>
+              </div>
+
+              <div id="ron-modio-banner" class="band band-warn" hidden>
+                <div class="band-body">
+                  <strong>mod.io cache detected</strong>
+                  <p id="ron-modio-text">In-game mod.io files can conflict with Nexus mods and trigger Corrupted Data errors.</p>
+                </div>
+                <button type="button" id="clear-ron-modio" class="primary">Clear mod.io</button>
+              </div>
+
+              <div id="ron-loose-banner" class="band band-accent" hidden>
+                <div class="band-body">
+                  <strong>Loose mods found in Paks root</strong>
+                  <p id="ron-loose-text">Move user .pak mods into ~mods so Mod Manager can toggle and pack them safely.</p>
+                </div>
+                <button type="button" id="migrate-ron-paks" class="primary">Move to ~mods</button>
               </div>
 
               <div id="mods-need-folder" class="empty-state onboarding-card" hidden>
