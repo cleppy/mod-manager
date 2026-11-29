@@ -53,6 +53,8 @@ pub struct ModRow {
     pub nexus_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -81,6 +83,8 @@ struct CachedDownload {
     game: String,
     nexus_mod_id: Option<u64>,
     nexus_file_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hint_name: Option<String>,
 }
 
 /// `true` means spawn the patcher. `false` means leave it alone.
@@ -879,6 +883,7 @@ fn list_deadlock_mod_rows(
                     nexus::update_page_url_for_games(&adapter.id, id, &saved.games)
                 }),
                 kind: Some(kind),
+                contents: info.contents,
             }
         })
         .collect()
@@ -974,6 +979,7 @@ fn list_pak_mod_rows(
                     nexus::update_page_url_for_games(&adapter.id, id, &saved.games)
                 }),
                 kind: Some(kind.to_string()),
+                contents: Vec::new(),
             })
         }));
     }
@@ -1030,6 +1036,7 @@ fn list_ron_fmod_bank_rows(game_dir: &Path, saved: &settings::Settings) -> Vec<M
                     nexus::update_page_url_for_games(games::READY_OR_NOT, id, &saved.games)
                 }),
                 kind: Some("fmod_bank".to_string()),
+                contents: Vec::new(),
             }
         })
         .collect()
@@ -1079,6 +1086,7 @@ fn list_folder_mod_rows(
                     nexus::update_page_url_for_games(&adapter.id, id, &saved.games)
                 }),
                 kind: None,
+                contents: Vec::new(),
             })
         })
         .collect::<Vec<_>>();
@@ -1128,6 +1136,7 @@ fn mod_row(
         missing: install::missing_required(&required, installed),
         nexus_url,
         kind: None,
+        contents: Vec::new(),
     }
 }
 
@@ -1189,6 +1198,17 @@ fn install_archive_for_adapter(
     running: bool,
     only: Option<&str>,
 ) -> Result<(), String> {
+    install_archive_for_adapter_with_hint(adapter, game_dir, files, running, only, None)
+}
+
+fn install_archive_for_adapter_with_hint(
+    adapter: &games::GameAdapter,
+    game_dir: &Path,
+    files: &[(&str, &[u8])],
+    running: bool,
+    only: Option<&str>,
+    archive_hint: Option<&str>,
+) -> Result<(), String> {
     if running {
         return Err(CLOSE_GAME.into());
     }
@@ -1197,7 +1217,8 @@ fn install_archive_for_adapter(
     }
     let names: Vec<String> = files.iter().map(|(name, _)| (*name).to_string()).collect();
     let allow_banks = adapter.id == games::READY_OR_NOT;
-    let detected = archive::classify_for_format_with_options(&names, adapter.format, allow_banks);
+    let detected =
+        archive::classify_for_format_with_hint(&names, adapter.format, allow_banks, archive_hint);
     match adapter.format {
         games::ModFormat::UnrealPak => {
             return install_pak_archive(adapter, game_dir, files, &detected, only);
@@ -2225,6 +2246,38 @@ fn cached_incoming(cache: &Path, skipped: &[String], game_id: &str) -> Vec<Incom
 }
 
 #[tauri::command]
+fn rename_mod(app: tauri::AppHandle, name: String, new_name: String) -> Result<String, String> {
+    plain_name(&name)?;
+    let game_dir = require_stopped(&app)?;
+    let mut saved = load_settings(&app)?;
+    let adapter = active_adapter(&saved);
+    if adapter.format != games::ModFormat::Source2Vpk {
+        return Err(format!("Renaming is only supported for {} VPK mods.", adapter.title));
+    }
+    let renamed = deadlock::rename_vpk_mod(&game_dir, &name, &new_name)?;
+    let game_id = adapter.id;
+    for record in &mut saved.mods {
+        if record.folder == name && record.game.as_deref().unwrap_or(games::DARKTIDE) == game_id {
+            record.folder = renamed.clone();
+        }
+    }
+    if let Some(pack_list) = saved.packs.get_mut(&game_id) {
+        for item in pack_list.iter_mut() {
+            if *item == name {
+                *item = renamed.clone();
+            }
+        }
+    }
+    for item in &mut saved.pack {
+        if *item == name {
+            *item = renamed.clone();
+        }
+    }
+    let _ = save_settings(&app, &saved);
+    Ok(renamed)
+}
+
+#[tauri::command]
 fn confirm_install(app: tauri::AppHandle, id: String) -> Result<(), String> {
     checked_id(&id)?;
     let (archive_key, only) = split_install_id(&id);
@@ -2233,26 +2286,44 @@ fn confirm_install(app: tauri::AppHandle, id: String) -> Result<(), String> {
     let game_id = adapter.id.clone();
     let game_dir = require_stopped(&app)?;
     let cache = cache_dir(&app)?;
-    if read_cached_row(&cache, &id)
-        .or_else(|| cached_row_for_hash(&cache, &archive_key))
-        .is_some_and(|row| row.game != game_id)
-    {
+    let cached = read_cached_row(&cache, &id)
+        .or_else(|| read_cached_row(&cache, &archive_key))
+        .or_else(|| cached_row_for_hash(&cache, &archive_key));
+    if cached.as_ref().is_some_and(|row| row.game != game_id) {
         return Err("Select the game this download was made for.".into());
     }
     let archive_path = find_download(&app, &archive_key)?;
+    let archive_hint: Option<String> = cached
+        .as_ref()
+        .and_then(|row| row.hint_name.clone())
+        .or_else(|| {
+            archive_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+        });
     let owned = read_archive(&archive_path)?;
     let refs: Vec<(&str, &[u8])> = owned
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .collect();
-    install_archive_for_adapter(&adapter, &game_dir, &refs, false, only.as_deref())?;
+    install_archive_for_adapter_with_hint(
+        &adapter,
+        &game_dir,
+        &refs,
+        false,
+        only.as_deref(),
+        archive_hint.as_deref(),
+    )?;
     record_skip_token(&app, &game_id, &id, &archive_path, only.is_none())?;
-    let cached = read_cached_row(&cache, &id)
-        .or_else(|| read_cached_row(&cache, &archive_key))
-        .or_else(|| cached_row_for_hash(&cache, &archive_key));
     let names: Vec<String> = refs.iter().map(|(name, _)| (*name).to_string()).collect();
     let allow_banks = adapter.id == games::READY_OR_NOT;
-    let detected = archive::classify_for_format_with_options(&names, adapter.format, allow_banks);
+    let detected = archive::classify_for_format_with_hint(
+        &names,
+        adapter.format,
+        allow_banks,
+        archive_hint.as_deref(),
+    );
     if adapter.supports_patch
         && detected
             .iter()
@@ -2684,13 +2755,23 @@ async fn handle_nxm(app: tauri::AppHandle, url: String) -> Result<(), String> {
         .send()
         .await
         .map_err(|_| "Could not download the Nexus download link.".to_string())?;
-    let named = response
+    let disposition = response
         .headers()
         .get(reqwest::header::CONTENT_DISPOSITION)
         .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let named = disposition
+        .as_deref()
         .and_then(extension_from_disposition)
         .or_else(|| extension_from_url(&uri))
         .unwrap_or("zip");
+    let cdn_filename = disposition
+        .as_deref()
+        .and_then(filename_from_disposition)
+        .or_else(|| filename_from_url(&uri));
+    let nexus_title = fetch_nexus_mod_title(&client, &link.game, link.mod_id, &key).await;
+    let hint_name = nexus_title.clone().or(cdn_filename);
+    let transfer_label = nexus_title.unwrap_or(transfer_label);
     let game_id = games::from_nexus_domain(&link.game, &saved.games)
         .unwrap_or_else(|| games::DARKTIDE.to_string());
     let format = games::resolve_adapter(&game_id, &saved.games)
@@ -2705,8 +2786,12 @@ async fn handle_nxm(app: tauri::AppHandle, url: String) -> Result<(), String> {
     ));
     let id = save_download(&app, &url, &transfer_label, response, &file_path).await?;
     let file_path = align_archive_extension(&file_path)?;
-    let (detected, label, kind, installable) =
-        classify_saved(&file_path, format, game_id == games::READY_OR_NOT);
+    let (detected, label, kind, installable) = classify_saved(
+        &file_path,
+        format,
+        game_id == games::READY_OR_NOT,
+        hint_name.as_deref(),
+    );
     let final_label = label.clone();
     cache_download_rows(
         &cache,
@@ -2716,6 +2801,7 @@ async fn handle_nxm(app: tauri::AppHandle, url: String) -> Result<(), String> {
         link.mod_id,
         link.file_id,
         &game_id,
+        hint_name,
         (label, kind, installable),
     )?;
     let _ = app.emit(
@@ -2752,6 +2838,54 @@ fn extension_from_name(name: &str) -> Option<&'static str> {
 fn extension_from_url(uri: &str) -> Option<&'static str> {
     let path = uri.split('?').next().unwrap_or(uri);
     extension_from_name(path)
+}
+
+async fn fetch_nexus_mod_title(
+    client: &reqwest::Client,
+    game_domain: &str,
+    mod_id: u64,
+    key: &str,
+) -> Option<String> {
+    let url = format!("https://api.nexusmods.com/v1/games/{game_domain}/mods/{mod_id}.json");
+    let response = nexus_send(client, &url, key).await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = response.json().await.ok()?;
+    body.get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn filename_from_url(uri: &str) -> Option<String> {
+    let path = uri.split('?').next().unwrap_or(uri);
+    let name = path.rsplit('/').next()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.replace("%20", " "))
+    }
+}
+
+fn filename_from_disposition(value: &str) -> Option<String> {
+    for part in value.split(';') {
+        let part = part.trim();
+        if let Some(rest) = strip_prefix_ignore(part, "filename*=") {
+            let name = rest.rsplit_once("''").map(|(_, name)| name).unwrap_or(rest);
+            let name = name.trim().trim_matches('"');
+            if !name.is_empty() {
+                return Some(name.replace("%20", " "));
+            }
+        } else if let Some(rest) = strip_prefix_ignore(part, "filename=") {
+            let name = rest.trim().trim_matches('"');
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn extension_from_disposition(value: &str) -> Option<&'static str> {
@@ -2812,6 +2946,7 @@ fn classify_saved(
     path: &Path,
     format: games::ModFormat,
     allow_fmod_banks: bool,
+    hint_name: Option<&str>,
 ) -> (Vec<archive::Detected>, String, String, bool) {
     let name = path
         .file_name()
@@ -2828,11 +2963,17 @@ fn classify_saved(
     let names: Vec<String> = read_archive(path)
         .map(|files| files.into_iter().map(|(entry, _)| entry).collect())
         .unwrap_or_default();
-    let detected = archive::classify_for_format_with_options(&names, format, allow_fmod_banks);
+    let detected = archive::classify_for_format_with_hint(
+        &names,
+        format,
+        allow_fmod_banks,
+        hint_name.or(Some(name)),
+    );
     let (label, kind, installable) = incoming_label(&detected, path);
     (detected, label, kind, installable)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cache_download_rows(
     cache: &Path,
     hash: &str,
@@ -2841,6 +2982,7 @@ fn cache_download_rows(
     mod_id: u64,
     file_id: u64,
     game_id: &str,
+    hint_name: Option<String>,
     fallback: (String, String, bool),
 ) -> Result<(), String> {
     let mods: Vec<&str> = detected
@@ -2870,6 +3012,7 @@ fn cache_download_rows(
                 game: game_id.to_string(),
                 nexus_mod_id: Some(mod_id),
                 nexus_file_id: Some(file_id),
+                hint_name,
             },
         );
     }
@@ -2885,6 +3028,7 @@ fn cache_download_rows(
                 game: game_id.to_string(),
                 nexus_mod_id: Some(mod_id),
                 nexus_file_id: Some(file_id),
+                hint_name: hint_name.clone(),
             },
         )?;
     }
@@ -3288,6 +3432,7 @@ fn import_pack(app: tauri::AppHandle, path: String) -> Result<(), String> {
         game: game_id,
         nexus_mod_id: None,
         nexus_file_id: None,
+        hint_name: None,
     };
     if let Err(err) = write_cached_row(&cache, &row) {
         let _ = std::fs::remove_file(dest);
@@ -3550,7 +3695,8 @@ pub fn run() {
             ron_status,
             clear_ron_mod_io,
             migrate_ron_root_paks,
-            open_mods_folder
+            open_mods_folder,
+            rename_mod
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -3989,6 +4135,7 @@ mod tests {
                 game: games::DARKTIDE.into(),
                 nexus_mod_id: Some(12),
                 nexus_file_id: Some(34),
+                hint_name: None,
             },
         )
         .unwrap();
@@ -4285,6 +4432,19 @@ mod tests {
         let target_rows = list_mod_rows(target_game.path(), &saved);
         assert_eq!(target_rows.len(), 1);
         assert_eq!(target_rows[0].name, "HazeSkin");
+
+        // Archive hint names a root-level generic `pak01_dir.vpk` after the archive/Nexus title.
+        install_archive_for_adapter_with_hint(
+            &adapter,
+            target_game.path(),
+            &[("citadel/addons/pak01_dir.vpk", b"skin-dir")],
+            false,
+            None,
+            Some("Cyberpunk_Haze-42-1-0-1725123456.zip"),
+        )
+        .unwrap();
+        let after_hint = list_mod_rows(target_game.path(), &saved);
+        assert!(after_hint.iter().any(|r| r.name == "Cyberpunk_Haze"));
         assert_eq!(
             std::fs::read(
                 target_game

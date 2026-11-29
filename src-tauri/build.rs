@@ -35,6 +35,7 @@ fn main() {
             "clear_ron_mod_io",
             "migrate_ron_root_paks",
             "open_mods_folder",
+            "rename_mod",
         ]),
     ))
     .expect("failed to run tauri-build");

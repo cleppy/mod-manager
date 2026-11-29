@@ -40,12 +40,101 @@ pub fn classify_for_format_with_options(
     format: ModFormat,
     allow_fmod_banks: bool,
 ) -> Vec<Detected> {
+    classify_for_format_with_hint(entries, format, allow_fmod_banks, None)
+}
+
+pub fn classify_for_format_with_hint(
+    entries: &[String],
+    format: ModFormat,
+    allow_fmod_banks: bool,
+    archive_hint: Option<&str>,
+) -> Vec<Detected> {
     match format {
         ModFormat::DarktideLua => classify(entries),
         ModFormat::UnrealPak => classify_paks(entries, allow_fmod_banks),
-        ModFormat::Source2Vpk => classify_vpks(entries),
+        ModFormat::Source2Vpk => classify_vpks(entries, archive_hint),
         ModFormat::FolderMods => classify_folders(entries),
     }
+}
+
+pub fn clean_archive_hint(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let stem = match base.rsplit_once('.') {
+        Some((s, ext))
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "zip" | "7z" | "vpk" | "pak" | "rar"
+            ) =>
+        {
+            s
+        }
+        _ => base,
+    };
+    let stem = strip_nexus_filename_suffix(stem);
+    let stem = stem
+        .strip_suffix("_dir")
+        .or_else(|| stem.strip_suffix("_DIR"))
+        .unwrap_or(stem)
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '_' | '-'));
+    if stem.is_empty()
+        || is_generic_pak_slot_stem(stem)
+        || is_generated_cache_stem(stem)
+    {
+        return None;
+    }
+    let clean = safe_entry_name(stem);
+    if clean.is_empty() || is_generic_pak_slot_stem(&clean) {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn strip_nexus_filename_suffix(stem: &str) -> &str {
+    // Nexus CDN filenames often end in `-<modId>-<ver...>-<10-digit-unix-timestamp>`
+    let parts: Vec<&str> = stem.split('-').collect();
+    if parts.len() < 3 {
+        return stem;
+    }
+    let last = parts[parts.len() - 1];
+    let looks_like_timestamp =
+        (9..=12).contains(&last.len()) && last.bytes().all(|b| b.is_ascii_digit());
+    if !looks_like_timestamp {
+        return stem;
+    }
+    let mut keep = parts.len() - 1;
+    while keep > 1 {
+        let seg = parts[keep - 1];
+        let is_ver_token = !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'v' | b'V'));
+        if is_ver_token {
+            keep -= 1;
+        } else {
+            break;
+        }
+    }
+    let prefix_len: usize = parts[..keep].iter().map(|p| p.len()).sum::<usize>() + (keep - 1);
+    &stem[..prefix_len]
+}
+
+fn is_generated_cache_stem(stem: &str) -> bool {
+    // Ignore internal cache fallback names like `deadlock-123-456`
+    let mut parts = stem.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    let Some(third) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && first.eq_ignore_ascii_case("deadlock")
+        && second.bytes().all(|b| b.is_ascii_digit())
+        && third.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_vpk_chunk_stem(stem: &str) -> Option<&str> {
@@ -66,7 +155,15 @@ fn is_generic_pak_slot_stem(stem: &str) -> bool {
     rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn classify_vpks(entries: &[String]) -> Vec<Detected> {
+fn is_generic_vpk_parent(dir_name: &str) -> bool {
+    matches!(
+        dir_name.to_ascii_lowercase().as_str(),
+        "addons" | "citadel" | "game" | "deadlock" | "mods" | "vpk" | "content"
+    )
+}
+
+fn classify_vpks(entries: &[String], archive_hint: Option<&str>) -> Vec<Detected> {
+    let hint_name = archive_hint.and_then(clean_archive_hint);
     let normalized: Vec<String> = entries
         .iter()
         .filter(|e| !is_zip_slip(e))
@@ -116,18 +213,22 @@ fn classify_vpks(entries: &[String]) -> Vec<Detected> {
         chunks.sort_by_key(|(num, _)| *num);
         let chunk_paths: Vec<String> = chunks.into_iter().map(|(_, p)| p).collect();
 
-        // If the filename is a generic pak01_dir.vpk inside a descriptive folder, use the folder name!
-        let preferred_raw = if is_generic_pak_slot_stem(stem) && !dir.is_empty() {
-            let parent = dir.rsplit('/').next().unwrap_or(dir);
-            if !parent.eq_ignore_ascii_case("addons") && !parent.eq_ignore_ascii_case("citadel") {
-                parent
+        // Prefer descriptive subfolder name, then archive/Nexus name hint, before falling back to `pak01`.
+        let preferred_raw: String = if is_generic_pak_slot_stem(stem) {
+            let folder_candidate = dir
+                .rsplit('/')
+                .find(|segment| !segment.is_empty() && !is_generic_vpk_parent(segment));
+            if let Some(folder) = folder_candidate {
+                folder.to_string()
+            } else if let Some(hint) = &hint_name {
+                hint.clone()
             } else {
-                base_prefix
+                base_prefix.to_string()
             }
         } else {
-            base_prefix
+            base_prefix.to_string()
         };
-        let mut name = safe_entry_name(preferred_raw);
+        let mut name = safe_entry_name(&preferred_raw);
         if name.is_empty() {
             continue;
         }

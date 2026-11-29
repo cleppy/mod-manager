@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,8 @@ const MANIFEST_FILE: &str = ".modmanager-vpk.json";
 const DISABLED_DIR: &str = ".disabled";
 const GAMEINFO_BACKUP: &str = "gameinfo.gi.modmanager-orig";
 const ADDONS_TOKEN: &str = "citadel/addons";
+const VPK_SIGNATURE: u32 = 0x55AA_1234;
+const MAX_VPK_TREE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct VpkEntry {
@@ -17,6 +20,8 @@ struct VpkEntry {
     slot: Option<u32>,
     #[serde(default)]
     chunks: usize,
+    #[serde(default)]
+    custom_name: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +29,7 @@ pub struct VpkModInfo {
     pub name: String,
     pub enabled: bool,
     pub slot: Option<u32>,
+    pub contents: Vec<String>,
 }
 
 pub fn patch_state(game_dir: &Path) -> PatchState {
@@ -307,25 +313,333 @@ fn load_and_sync_manifest(game_dir: &Path) -> Vec<VpkEntry> {
             .collect();
         untracked.sort();
         for slot in untracked {
-            let mut candidate = format!("pak{slot:02}");
-            let mut suffix = 2;
-            while entries
-                .iter()
-                .any(|item| item.name.eq_ignore_ascii_case(&candidate))
-            {
-                candidate = format!("pak{slot:02}_{suffix}");
-                suffix += 1;
-            }
+            let vpk_path = addons.join(slot_dir_filename(slot));
+            let base = infer_vpk_name(&vpk_path).unwrap_or_else(|| format!("pak{slot:02}"));
+            let candidate = unique_vpk_name(&entries, &base, None);
             entries.push(VpkEntry {
                 name: candidate,
                 enabled: true,
                 slot: Some(slot),
                 chunks: count_slot_chunks(&addons, slot),
+                custom_name: false,
             });
         }
     }
 
+    // Upgrade previously auto-saved generic `pakNN` names when we can infer a descriptive VPK name.
+    let mut upgraded = false;
+    for idx in 0..entries.len() {
+        if entries[idx].custom_name || !is_generic_slot_name(&entries[idx].name) {
+            continue;
+        }
+        let Some(vpk_path) = entry_vpk_path(game_dir, &entries[idx]) else {
+            continue;
+        };
+        let Some(inferred) = infer_vpk_name(&vpk_path) else {
+            continue;
+        };
+        let candidate = unique_vpk_name(&entries, &inferred, Some(idx));
+        if candidate != entries[idx].name {
+            if !entries[idx].enabled {
+                let _ = rename_disabled_files(&disabled, &entries[idx].name, &candidate, entries[idx].chunks);
+            }
+            entries[idx].name = candidate;
+            upgraded = true;
+        }
+    }
+    if upgraded {
+        let _ = save_manifest(game_dir, &entries);
+    }
+
     entries
+}
+
+fn is_generic_slot_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("pak") else {
+        return false;
+    };
+    let digits = rest.split('_').next().unwrap_or("");
+    digits.len() == 2 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn unique_vpk_name(entries: &[VpkEntry], base: &str, skip_idx: Option<usize>) -> String {
+    let taken = |cand: &str| {
+        entries.iter().enumerate().any(|(i, item)| {
+            skip_idx != Some(i) && item.name.eq_ignore_ascii_case(cand)
+        })
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    let mut suffix = 2;
+    loop {
+        let cand = format!("{base} ({suffix})");
+        if !taken(&cand) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+fn entry_vpk_path(game_dir: &Path, entry: &VpkEntry) -> Option<PathBuf> {
+    if entry.enabled {
+        let slot = entry.slot?;
+        Some(addons_dir(game_dir).join(slot_dir_filename(slot)))
+    } else {
+        Some(disabled_dir(game_dir).join(disabled_dir_filename(&entry.name)))
+    }
+}
+
+fn rename_disabled_files(
+    disabled: &Path,
+    old_name: &str,
+    new_name: &str,
+    chunks: usize,
+) -> Result<(), String> {
+    let old_dir = disabled.join(disabled_dir_filename(old_name));
+    let new_dir = disabled.join(disabled_dir_filename(new_name));
+    if old_dir.is_file() {
+        std::fs::rename(&old_dir, &new_dir)
+            .map_err(|_| "Could not rename disabled VPK mod.".to_string())?;
+    }
+    for c in 0..chunks {
+        let old_chunk = disabled.join(disabled_chunk_filename(old_name, c));
+        let new_chunk = disabled.join(disabled_chunk_filename(new_name, c));
+        if old_chunk.is_file() {
+            let _ = std::fs::rename(&old_chunk, &new_chunk);
+        }
+    }
+    Ok(())
+}
+
+pub fn read_vpk_internal_paths(vpk_path: &Path, limit: usize) -> Vec<String> {
+    let Ok(mut file) = std::fs::File::open(vpk_path) else {
+        return Vec::new();
+    };
+    let mut header = [0u8; 28];
+    if file.read_exact(&mut header[..12]).is_err() {
+        return Vec::new();
+    }
+    let sig = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    if sig != VPK_SIGNATURE {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let tree_size = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    if tree_size == 0 || tree_size > MAX_VPK_TREE_BYTES {
+        return Vec::new();
+    }
+    match version {
+        1 => {}
+        2 => {
+            if file.read_exact(&mut header[12..28]).is_err() {
+                return Vec::new();
+            }
+        }
+        _ => return Vec::new(),
+    }
+    let mut tree = vec![0u8; tree_size];
+    if file.read_exact(&mut tree).is_err() {
+        return Vec::new();
+    }
+    parse_vpk_tree(&tree, limit)
+}
+
+fn read_cstr<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    let start = *pos;
+    if start >= buf.len() {
+        return None;
+    }
+    let rel_end = buf[start..].iter().position(|&b| b == 0)?;
+    *pos = start + rel_end + 1;
+    std::str::from_utf8(&buf[start..start + rel_end]).ok()
+}
+
+fn parse_vpk_tree(tree: &[u8], limit: usize) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut pos = 0usize;
+    while let Some(ext) = read_cstr(tree, &mut pos) {
+        if ext.is_empty() {
+            break;
+        }
+        while let Some(dir) = read_cstr(tree, &mut pos) {
+            if dir.is_empty() {
+                break;
+            }
+            while let Some(file) = read_cstr(tree, &mut pos) {
+                if file.is_empty() {
+                    break;
+                }
+                if pos + 18 > tree.len() {
+                    return paths;
+                }
+                let preload = u16::from_le_bytes([tree[pos + 4], tree[pos + 5]]) as usize;
+                pos += 18;
+                if pos + preload > tree.len() {
+                    return paths;
+                }
+                pos += preload;
+                let full = if dir == " " || dir.is_empty() {
+                    format!("{file}.{ext}")
+                } else {
+                    format!("{dir}/{file}.{ext}")
+                };
+                paths.push(full);
+                if paths.len() >= limit {
+                    return paths;
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn map_deadlock_hero(token: &str) -> Option<&'static str> {
+    match token.to_ascii_lowercase().as_str() {
+        "atlas" | "abrams" => Some("Abrams"),
+        "bebop" => Some("Bebop"),
+        "billy" | "punkgoat" => Some("Billy"),
+        "nano" | "calico" => Some("Calico"),
+        "doorman" => Some("Doorman"),
+        "drifter" => Some("Drifter"),
+        "sumo" | "dynamo" => Some("Dynamo"),
+        "slork" | "fathom" => Some("Fathom"),
+        "orion" | "archer" | "grey_talon" | "greytalon" => Some("Grey Talon"),
+        "haze" => Some("Haze"),
+        "astro" | "holliday" => Some("Holliday"),
+        "inferno" | "infernus" => Some("Infernus"),
+        "tengu" | "ivy" => Some("Ivy"),
+        "kelvin" => Some("Kelvin"),
+        "ghost" | "geist" | "lady_geist" => Some("Lady Geist"),
+        "lash" => Some("Lash"),
+        "forge" | "mcginnis" => Some("McGinnis"),
+        "mina" | "vampirebat" => Some("Mina"),
+        "mirage" => Some("Mirage"),
+        "digger" | "krill" | "mo_and_krill" => Some("Mo & Krill"),
+        "paige" | "bookworm" => Some("Paige"),
+        "chrono" | "paradox" => Some("Paradox"),
+        "synth" | "pocket" => Some("Pocket"),
+        "gigawatt" | "seven" => Some("Seven"),
+        "shiv" => Some("Shiv"),
+        "magician" | "sinclair" => Some("Sinclair"),
+        "trapper" => Some("Trapper"),
+        "victor" | "frank" => Some("Victor"),
+        "hornet" | "vindicta" => Some("Vindicta"),
+        "viscous" => Some("Viscous"),
+        "kali" | "viper" | "vyper" => Some("Vyper"),
+        "warden" => Some("Warden"),
+        "wraith" => Some("Wraith"),
+        "wrecker" => Some("Wrecker"),
+        "yamato" => Some("Yamato"),
+        _ => None,
+    }
+}
+
+fn infer_vpk_name(vpk_path: &Path) -> Option<String> {
+    let paths = read_vpk_internal_paths(vpk_path, 256);
+    infer_vpk_name_from_paths(&paths)
+}
+
+fn infer_vpk_name_from_paths(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut hero: Option<&'static str> = None;
+    let mut has_models = false;
+    let mut has_sounds = false;
+    let mut has_panorama = false;
+    let mut has_particles = false;
+    let mut has_maps = false;
+    let mut has_materials = false;
+    let mut has_scripts = false;
+
+    for path in paths {
+        let lower = path.to_ascii_lowercase();
+        if lower.starts_with("models/") {
+            has_models = true;
+        } else if lower.starts_with("sounds/") || lower.starts_with("soundevents/") {
+            has_sounds = true;
+        } else if lower.starts_with("panorama/") {
+            has_panorama = true;
+        } else if lower.starts_with("particles/") {
+            has_particles = true;
+        } else if lower.starts_with("maps/") {
+            has_maps = true;
+        } else if lower.starts_with("materials/") {
+            has_materials = true;
+        } else if lower.starts_with("scripts/") {
+            has_scripts = true;
+        }
+        if hero.is_none() {
+            for seg in lower.split(['/', '_', '.']) {
+                if let Some(found) = map_deadlock_hero(seg) {
+                    hero = Some(found);
+                    break;
+                }
+            }
+        }
+    }
+
+    let category = if has_models {
+        "Skin"
+    } else if has_sounds {
+        "Audio"
+    } else if has_panorama {
+        "HUD"
+    } else if has_particles {
+        "VFX"
+    } else if has_maps {
+        "Map"
+    } else if has_materials {
+        "Textures"
+    } else if has_scripts {
+        "Config"
+    } else {
+        ""
+    };
+
+    if let Some(hero_name) = hero {
+        if category.is_empty() {
+            return Some(format!("{hero_name} Mod"));
+        }
+        return Some(format!("{hero_name} {category}"));
+    }
+
+    // No specific hero: pick the most informative subfolder or stem from the first path.
+    let hint = paths.iter().find_map(|p| {
+        let segs: Vec<&str> = p.split('/').collect();
+        if segs.len() >= 3 {
+            let sub = segs[segs.len() - 2];
+            if !matches!(
+                sub.to_ascii_lowercase().as_str(),
+                "models" | "materials" | "sounds" | "panorama" | "images" | "hud" | "scripts" | "heroes" | "heroes_staging"
+            ) {
+                return Some(sub.to_string());
+            }
+        }
+        segs.last()
+            .and_then(|file| file.split('.').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+
+    match (category.is_empty(), hint) {
+        (false, Some(h)) => {
+            let clean = crate::archive::safe_entry_name(&h);
+            if clean.is_empty() {
+                Some(format!("{category} Mod"))
+            } else {
+                Some(format!("{category} - {clean}"))
+            }
+        }
+        (false, None) => Some(format!("{category} Mod")),
+        (true, Some(h)) => {
+            let clean = crate::archive::safe_entry_name(&h);
+            if clean.is_empty() { None } else { Some(clean) }
+        }
+        (true, None) => None,
+    }
 }
 
 fn save_manifest(game_dir: &Path, entries: &[VpkEntry]) -> Result<(), String> {
@@ -414,10 +728,16 @@ fn reslot_enabled(game_dir: &Path, entries: &mut [VpkEntry]) -> Result<(), Strin
 pub fn list_vpk_mods(game_dir: &Path) -> Vec<VpkModInfo> {
     load_and_sync_manifest(game_dir)
         .into_iter()
-        .map(|e| VpkModInfo {
-            name: e.name,
-            enabled: e.enabled,
-            slot: e.slot,
+        .map(|e| {
+            let contents = entry_vpk_path(game_dir, &e)
+                .map(|path| read_vpk_internal_paths(&path, 8))
+                .unwrap_or_default();
+            VpkModInfo {
+                name: e.name,
+                enabled: e.enabled,
+                slot: e.slot,
+                contents,
+            }
         })
         .collect()
 }
@@ -487,9 +807,43 @@ pub fn install_vpk_mod(
         enabled: true,
         slot: Some(free_slot),
         chunks: chunk_bytes.len(),
+        custom_name: !is_generic_slot_name(name),
     });
     reslot_enabled(game_dir, &mut entries)?;
     save_manifest(game_dir, &entries)
+}
+
+pub fn rename_vpk_mod(game_dir: &Path, old_name: &str, new_name: &str) -> Result<String, String> {
+    let clean = new_name.trim();
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains('\0')
+    {
+        return Err("Enter a valid mod name.".into());
+    }
+    let disabled = disabled_dir(game_dir);
+    let mut entries = load_and_sync_manifest(game_dir);
+    let idx = entries
+        .iter()
+        .position(|e| e.name == old_name)
+        .ok_or_else(|| "Mod not found.".to_string())?;
+    if entries
+        .iter()
+        .enumerate()
+        .any(|(i, e)| i != idx && e.name.eq_ignore_ascii_case(clean))
+    {
+        return Err("Another mod already uses that name.".into());
+    }
+    if !entries[idx].enabled && entries[idx].name != clean {
+        rename_disabled_files(&disabled, &entries[idx].name, clean, entries[idx].chunks)?;
+    }
+    entries[idx].name = clean.to_string();
+    entries[idx].custom_name = true;
+    save_manifest(game_dir, &entries)?;
+    Ok(clean.to_string())
 }
 
 pub fn set_vpk_enabled(game_dir: &Path, name: &str, enabled: bool) -> Result<(), String> {
@@ -749,5 +1103,64 @@ GameInfo
         assert_eq!(after[0].name, "MinimalHUD");
         assert_eq!(after[0].slot, Some(1));
         assert_eq!(std::fs::read(addons.join("pak01_dir.vpk")).unwrap(), b"hud-dir");
+    }
+
+    fn build_minimal_vpk_v2(entries: &[(&str, &str, &str)]) -> Vec<u8> {
+        let mut tree = Vec::new();
+        for (ext, dir, file) in entries {
+            tree.extend_from_slice(ext.as_bytes());
+            tree.push(0);
+            tree.extend_from_slice(dir.as_bytes());
+            tree.push(0);
+            tree.extend_from_slice(file.as_bytes());
+            tree.push(0);
+            tree.extend_from_slice(&[0u8; 16]);
+            tree.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            tree.push(0); // end of files in dir
+            tree.push(0); // end of dirs in ext
+        }
+        tree.push(0); // end of tree
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&VPK_SIGNATURE.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(tree.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&[0u8; 16]); // v2 extended header
+        buf.extend_from_slice(&tree);
+        buf
+    }
+
+    #[test]
+    fn vpk_tree_infers_hero_name_and_supports_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let addons = addons_dir(root.path());
+        std::fs::create_dir_all(&addons).unwrap();
+
+        let vpk_bytes = build_minimal_vpk_v2(&[(
+            "vmdl_c",
+            "models/heroes_staging/hornet",
+            "hornet_body",
+        )]);
+        std::fs::write(addons.join("pak01_dir.vpk"), &vpk_bytes).unwrap();
+
+        let listed = list_vpk_mods(root.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Vindicta Skin");
+        assert_eq!(listed[0].slot, Some(1));
+        assert_eq!(
+            listed[0].contents,
+            vec!["models/heroes_staging/hornet/hornet_body.vmdl_c".to_string()]
+        );
+
+        let renamed = rename_vpk_mod(root.path(), "Vindicta Skin", "Cyberpunk Vindicta").unwrap();
+        assert_eq!(renamed, "Cyberpunk Vindicta");
+        assert_eq!(list_vpk_mods(root.path())[0].name, "Cyberpunk Vindicta");
+
+        // Disable and rename again -> disabled file should follow the new name
+        set_vpk_enabled(root.path(), "Cyberpunk Vindicta", false).unwrap();
+        rename_vpk_mod(root.path(), "Cyberpunk Vindicta", "Neon Vindicta").unwrap();
+        assert!(disabled_dir(root.path()).join("Neon Vindicta.vpk").is_file());
+        set_vpk_enabled(root.path(), "Neon Vindicta", true).unwrap();
+        assert_eq!(list_vpk_mods(root.path())[0].name, "Neon Vindicta");
     }
 }

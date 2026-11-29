@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rename-mod"
+description = "Enables the rename_mod command without any pre-configured scope."
+commands.allow = ["rename_mod"]
+
+[[permission]]
+identifier = "deny-rename-mod"
+description = "Denies the rename_mod command without any pre-configured scope."
+commands.deny = ["rename_mod"]

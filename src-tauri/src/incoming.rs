@@ -58,7 +58,12 @@ fn offer_files(
         let mut found = rows_for(
             filename,
             hash,
-            &archive::classify_for_format_with_options(entries, format, allow_fmod_banks),
+            &archive::classify_for_format_with_hint(
+                entries,
+                format,
+                allow_fmod_banks,
+                Some(filename),
+            ),
         );
         found.retain(|row| !skipped.iter().any(|item| item == &row.id));
         rows.extend(found);

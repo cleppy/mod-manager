@@ -14,6 +14,7 @@ type ModRow = {
   missing: string[];
   nexus_url: string | null;
   kind?: string | null;
+  contents?: string[];
 };
 
 type RonStatus = {
@@ -931,6 +932,7 @@ function updateModCard(
 
   const nameBtn = item.querySelector<HTMLButtonElement>(".name-btn")!;
   nameBtn.setAttribute("aria-expanded", String(isExpanded));
+  nameBtn.title = row.name;
   item.querySelector<HTMLElement>(".name-text")!.textContent = row.name;
 
   const versionBadge = item.querySelector<HTMLElement>(".meta-pill")!;
@@ -997,6 +999,58 @@ function updateModCard(
   if (row.version) meta.append(metaPair("Version", row.version));
   if (row.author) meta.append(metaPair("Author", row.author));
   content.append(meta);
+
+  if (row.contents && row.contents.length > 0) {
+    const filesBox = document.createElement("div");
+    filesBox.className = "vpk-contents";
+    const filesLabel = document.createElement("span");
+    filesLabel.className = "vpk-contents-label";
+    filesLabel.textContent = "Inside VPK:";
+    const filesList = document.createElement("ul");
+    filesList.className = "vpk-contents-list";
+    for (const p of row.contents) {
+      const li = document.createElement("li");
+      li.textContent = p;
+      filesList.append(li);
+    }
+    filesBox.append(filesLabel, filesList);
+    content.append(filesBox);
+  }
+
+  if (activeFormat() === "source2_vpk") {
+    const renameForm = document.createElement("form");
+    renameForm.className = "rename-row";
+    const renameInput = document.createElement("input");
+    renameInput.type = "text";
+    renameInput.value = row.name;
+    renameInput.placeholder = "Custom mod name…";
+    renameInput.autocomplete = "off";
+    renameInput.spellcheck = false;
+    renameInput.setAttribute("aria-label", `Rename ${row.name}`);
+    const renameBtn = document.createElement("button");
+    renameBtn.type = "submit";
+    renameBtn.className = "ghost-btn";
+    renameBtn.textContent = "Rename";
+    renameForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const nextName = renameInput.value.trim();
+      if (!nextName || nextName === row.name) return;
+      void run(
+        async () => {
+          const renamed = await invoke<string>("rename_mod", {
+            name: row.name,
+            newName: nextName,
+          });
+          expanded = renamed;
+          cardElements.delete(row.name);
+        },
+        fault,
+        `Renamed to ${nextName}.`,
+      );
+    });
+    renameForm.append(renameInput, renameBtn);
+    content.append(renameForm);
+  }
 
   for (const dep of row.missing) {
     const lineItem = document.createElement("p");

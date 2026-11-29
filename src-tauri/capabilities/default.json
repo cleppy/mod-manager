@@ -40,6 +40,7 @@
     "allow-ron-status",
     "allow-clear-ron-mod-io",
     "allow-migrate-ron-root-paks",
-    "allow-open-mods-folder"
+    "allow-open-mods-folder",
+    "allow-rename-mod"
   ]
 }
