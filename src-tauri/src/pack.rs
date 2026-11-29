@@ -95,6 +95,31 @@ pub fn write_pack_for_adapter(
                         .map_err(|_| "Could not save the pack.".to_string())?;
                 }
             }
+            ModFormat::Source2Vpk => {
+                let Some((dir_bytes, chunks)) =
+                    crate::deadlock::read_vpk_for_pack(game_dir, name)?
+                else {
+                    continue;
+                };
+                if chunks.is_empty() {
+                    zip.start_file(format!("{name}.vpk"), options)
+                        .map_err(|_| "Could not save the pack.".to_string())?;
+                    zip.write_all(&dir_bytes)
+                        .map_err(|_| "Could not save the pack.".to_string())?;
+                } else {
+                    zip.start_file(format!("{name}/{name}_dir.vpk"), options)
+                        .map_err(|_| "Could not save the pack.".to_string())?;
+                    zip.write_all(&dir_bytes)
+                        .map_err(|_| "Could not save the pack.".to_string())?;
+                    for (c, bytes) in chunks.iter().enumerate() {
+                        zip.start_file(format!("{name}/{name}_{c:03}.vpk"), options)
+                            .map_err(|_| "Could not save the pack.".to_string())?;
+                        zip.write_all(bytes)
+                            .map_err(|_| "Could not save the pack.".to_string())?;
+                    }
+                }
+                wrote = true;
+            }
             ModFormat::DarktideLua | ModFormat::FolderMods => {
                 let enabled = mods_root.join(name);
                 let disabled = mods_root.join(format!("{name}.disabled"));

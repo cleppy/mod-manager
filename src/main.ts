@@ -4,7 +4,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { open } from "@tauri-apps/plugin-dialog";
 import { pulseAsciiShockwave, setAsciiThemeActive } from "./ascii-theme";
 
-type ModFormat = "darktide_lua" | "unreal_pak" | "folder_mods";
+type ModFormat = "darktide_lua" | "unreal_pak" | "source2_vpk" | "folder_mods";
 
 type ModRow = {
   name: string;
@@ -250,16 +250,22 @@ function activeFormat(): ModFormat {
   const profile = activeProfile();
   if (profile?.format) return profile.format;
   if (currentGameId === "ready_or_not") return "unreal_pak";
+  if (currentGameId === "deadlock") return "source2_vpk";
   if (currentGameId === "darktide") return "darktide_lua";
   return "folder_mods";
 }
 
 function supportsLoadOrder(): boolean {
-  return activeFormat() === "darktide_lua";
+  const fmt = activeFormat();
+  return fmt === "darktide_lua" || fmt === "source2_vpk";
 }
 
 function supportsPatch(): boolean {
-  return currentGameId === "darktide" && activeFormat() === "darktide_lua";
+  const fmt = activeFormat();
+  return (
+    (currentGameId === "darktide" && fmt === "darktide_lua") ||
+    (currentGameId === "deadlock" && fmt === "source2_vpk")
+  );
 }
 
 function folderKnown(): boolean {
@@ -272,6 +278,8 @@ function formatLabel(format: ModFormat): string {
       return "Lua + Load Order";
     case "unreal_pak":
       return "Unreal .pak";
+    case "source2_vpk":
+      return "Source 2 .vpk";
     case "folder_mods":
       return "Folder Mods";
   }
@@ -280,16 +288,29 @@ function formatLabel(format: ModFormat): string {
 function formatShortTag(game: GameProfile): string {
   const fmt =
     game.format ??
-    (game.id === "darktide" ? "darktide_lua" : game.id === "ready_or_not" ? "unreal_pak" : "folder_mods");
+    (game.id === "darktide"
+      ? "darktide_lua"
+      : game.id === "ready_or_not"
+        ? "unreal_pak"
+        : game.id === "deadlock"
+          ? "source2_vpk"
+          : "folder_mods");
   if (fmt === "darktide_lua") return "LUA";
   if (fmt === "unreal_pak") return "PAK";
+  if (fmt === "source2_vpk") return "VPK";
   return "DIR";
 }
 
 function heroUrlForGame(gameId: string, profile?: GameProfile): string | null {
   const appId =
     profile?.steam_app_id ??
-    (gameId === "darktide" ? 1361210 : gameId === "ready_or_not" ? 1144200 : undefined);
+    (gameId === "darktide"
+      ? 1361210
+      : gameId === "ready_or_not"
+        ? 1144200
+        : gameId === "deadlock"
+          ? 1422450
+          : undefined);
   return appId
     ? `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}/library_hero.jpg`
     : null;
@@ -436,27 +457,55 @@ function renderStatsAndPatch(patchStatus?: string) {
   }
 
   const patchSupported = supportsPatch();
+  const isDeadlock = currentGameId === "deadlock";
   const patchPill = must<HTMLElement>("#patch-pill");
+  const enablePatchBtn = must<HTMLButtonElement>("#enable-patch");
+  const deadlockBanner = must<HTMLElement>("#deadlock-patch-banner");
   patchPill.hidden = !patchSupported;
-  must<HTMLButtonElement>("#enable-patch").hidden = !patchSupported;
+  enablePatchBtn.hidden = !patchSupported;
+  enablePatchBtn.textContent = isDeadlock ? "Patch gameinfo.gi" : "Enable patch";
   must<HTMLElement>("#patch-settings-block").hidden = !patchSupported;
+  must<HTMLElement>("#patch-settings-title").textContent = isDeadlock
+    ? "Deadlock gameinfo.gi Mod Patch"
+    : "Darktide Bundle Mod Patch";
+  must<HTMLElement>("#patch-settings-copy").textContent = isDeadlock
+    ? "Restore vanilla SearchPaths in game/citadel/gameinfo.gi if verifying integrity or troubleshooting."
+    : "Restore unpatched Darktide bundle files if verifying integrity or troubleshooting.";
+
+  if (!isDeadlock || !folderKnown()) {
+    deadlockBanner.hidden = true;
+  }
 
   if (patchStatus !== undefined && patchSupported) {
     const word = must<HTMLElement>("#patch-word");
     const dot = must<HTMLElement>("#patch-dot");
     dot.className = "dot";
     if (patchStatus === "on") {
-      word.textContent = "Patch: Active";
+      word.textContent = isDeadlock ? "gameinfo.gi: Patched" : "Patch: Active";
       dot.classList.add("dot-green");
+      deadlockBanner.hidden = true;
     } else if (patchStatus === "removed") {
-      word.textContent = "Patch: Removed by update";
+      word.textContent = isDeadlock ? "gameinfo.gi: Reset by update" : "Patch: Removed by update";
       dot.classList.add("dot-warn");
+      if (isDeadlock && folderKnown()) {
+        deadlockBanner.hidden = false;
+        must<HTMLElement>("#deadlock-patch-title").textContent = "Deadlock update reset gameinfo.gi";
+        must<HTMLElement>("#deadlock-patch-text").textContent =
+          "A recent game update overwrote game/citadel/gameinfo.gi. Re-apply the patch to re-enable your VPK mods.";
+      }
     } else if (patchStatus === "off") {
-      word.textContent = "Patch: Off";
+      word.textContent = isDeadlock ? "gameinfo.gi: Unpatched" : "Patch: Off";
       dot.classList.add("dot-off");
+      if (isDeadlock && folderKnown()) {
+        deadlockBanner.hidden = false;
+        must<HTMLElement>("#deadlock-patch-title").textContent = "Deadlock gameinfo.gi is not patched";
+        must<HTMLElement>("#deadlock-patch-text").textContent =
+          "Patch game/citadel/gameinfo.gi so Source 2 loads VPK mods from citadel/addons.";
+      }
     } else {
       word.textContent = `Patch: ${patchStatus}`;
       dot.classList.add("dot-off");
+      deadlockBanner.hidden = true;
     }
   }
 }
@@ -479,7 +528,12 @@ function renderSettings(settings: Settings) {
   const active = activeProfile();
   const titleEl = must<HTMLElement>("#game-title");
   const nextTitle =
-    active?.title ?? (currentGameId === "ready_or_not" ? "Ready or Not" : "Darktide");
+    active?.title ??
+    (currentGameId === "ready_or_not"
+      ? "Ready or Not"
+      : currentGameId === "deadlock"
+        ? "Deadlock"
+        : "Darktide");
   if (switchedGame && !REDUCED_MOTION()) {
     titleEl.classList.add("is-switching");
     window.setTimeout(() => {
@@ -497,7 +551,8 @@ function renderSettings(settings: Settings) {
   const canLaunch =
     Boolean(active?.steam_app_id) ||
     currentGameId === "darktide" ||
-    currentGameId === "ready_or_not";
+    currentGameId === "ready_or_not" ||
+    currentGameId === "deadlock";
   const playBtn = must<HTMLButtonElement>("#launch-game");
   playBtn.disabled = !canLaunch;
   playBtn.title = canLaunch ? `Launch ${nextTitle} via Steam` : "Set a Steam App ID in Settings to launch via Steam";
@@ -505,7 +560,8 @@ function renderSettings(settings: Settings) {
   const canAutoFind =
     Boolean(active?.steam_dir_name) ||
     currentGameId === "darktide" ||
-    currentGameId === "ready_or_not";
+    currentGameId === "ready_or_not" ||
+    currentGameId === "deadlock";
   must<HTMLButtonElement>("#auto-find").hidden = !canAutoFind;
   must<HTMLButtonElement>("#open-mods-folder").hidden = !folderKnown();
 
@@ -588,8 +644,9 @@ function openAddGameCard() {
   showPlace("settings");
   const selector = must<HTMLSelectElement>("#add-game-id");
   selector.value =
-    ["darktide", "ready_or_not"].find((id) => !knownSettings.games.some((game) => game.id === id)) ??
-    "ready_or_not";
+    ["darktide", "ready_or_not", "deadlock"].find(
+      (id) => !knownSettings.games.some((game) => game.id === id),
+    ) ?? "deadlock";
   const card = must<HTMLElement>("#add-game-card");
   card.scrollIntoView({ behavior: REDUCED_MOTION() ? "auto" : "smooth", block: "nearest" });
   must<HTMLInputElement>("#add-game-path").focus();
@@ -600,7 +657,12 @@ function renderFolderNotes() {
   const choosing = knownDirs.length > 1;
   must<HTMLElement>("#mods-need-folder").hidden = known || choosing || !modsLoaded;
   must<HTMLElement>("#onboard-auto").hidden =
-    !(Boolean(activeProfile()?.steam_dir_name) || currentGameId === "darktide" || currentGameId === "ready_or_not");
+    !(
+      Boolean(activeProfile()?.steam_dir_name) ||
+      currentGameId === "darktide" ||
+      currentGameId === "ready_or_not" ||
+      currentGameId === "deadlock"
+    );
 
   if (currentGameId !== "darktide") {
     must<HTMLElement>("#framework-missing").hidden = true;
@@ -891,6 +953,15 @@ function updateModCard(
     kindChip.hidden = false;
     kindChip.textContent = "PAK";
     kindChip.title = "Unreal .pak archive";
+  } else if (row.kind && row.kind.startsWith("vpk")) {
+    const slotLabel = row.kind.includes(":") ? row.kind.split(":")[1] : "VPK";
+    kindChip.hidden = false;
+    kindChip.textContent = slotLabel || "VPK";
+    kindChip.classList.add("is-vpk");
+    kindChip.title =
+      slotLabel && slotLabel !== "VPK"
+        ? `Source 2 VPK addon (${slotLabel}_dir.vpk in citadel/addons)`
+        : "Disabled Source 2 VPK addon";
   } else {
     kindChip.hidden = true;
     kindChip.textContent = "";
@@ -1261,15 +1332,23 @@ function setAddMode(mode: "preset" | "custom") {
 function bind() {
   must<HTMLButtonElement>("#quick-add-game").addEventListener("click", () => openAddGameCard());
 
-  must<HTMLButtonElement>("#enable-patch").addEventListener("click", () => {
+  const triggerEnablePatch = (faultEl: HTMLElement) => {
+    const isDeadlock = currentGameId === "deadlock";
     void run(
       async () => {
         await invoke("enable_patch");
       },
-      must("#mast-fault"),
-      "Darktide mod patch enabled.",
+      faultEl,
+      isDeadlock ? "Deadlock gameinfo.gi patched." : "Darktide mod patch enabled.",
     );
-  });
+  };
+
+  must<HTMLButtonElement>("#enable-patch").addEventListener("click", () =>
+    triggerEnablePatch(must("#mast-fault")),
+  );
+  must<HTMLButtonElement>("#deadlock-enable-patch").addEventListener("click", () =>
+    triggerEnablePatch(must("#mods-fault")),
+  );
 
   const triggerAutoFind = (faultEl: HTMLElement) => {
     void run(
@@ -1425,12 +1504,13 @@ function bind() {
   });
 
   must<HTMLButtonElement>("#disable-patch").addEventListener("click", () => {
+    const isDeadlock = currentGameId === "deadlock";
     void run(
       async () => {
         await invoke("disable_patch");
       },
       must("#disable-fault"),
-      "Darktide mod patch disabled.",
+      isDeadlock ? "Deadlock gameinfo.gi restored." : "Darktide mod patch disabled.",
     );
   });
 

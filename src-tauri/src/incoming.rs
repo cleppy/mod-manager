@@ -43,6 +43,9 @@ fn offer_files(
         if is_pak(filename) && format != ModFormat::UnrealPak {
             continue;
         }
+        if is_vpk(filename) && format != ModFormat::Source2Vpk {
+            continue;
+        }
         if is_seven_zip(filename) && !seven_zip {
             rows.push(IncomingRow {
                 id: hash.to_string(),
@@ -106,7 +109,7 @@ pub fn download_entries(dir: &Path) -> Vec<(String, Vec<String>, u64, String)> {
             continue;
         }
         let filename = entry.file_name().to_string_lossy().into_owned();
-        if !is_zip(&filename) && !is_seven_zip(&filename) && !is_pak(&filename) {
+        if !is_zip(&filename) && !is_seven_zip(&filename) && !is_pak(&filename) && !is_vpk(&filename) {
             continue;
         }
         let path = entry.path();
@@ -136,8 +139,12 @@ fn is_pak(filename: &str) -> bool {
     extension_is(filename, "pak")
 }
 
+fn is_vpk(filename: &str) -> bool {
+    extension_is(filename, "vpk")
+}
+
 fn archive_names(path: &Path, filename: &str) -> Vec<String> {
-    if is_pak(filename) {
+    if is_pak(filename) || is_vpk(filename) {
         vec![filename.to_string()]
     } else if is_seven_zip(filename) {
         if seven_zip_on_path() {
@@ -312,6 +319,7 @@ fn archive_event(result: &std::result::Result<notify::Event, notify::Error>) -> 
                 ext.eq_ignore_ascii_case("zip")
                     || ext.eq_ignore_ascii_case("7z")
                     || ext.eq_ignore_ascii_case("pak")
+                    || ext.eq_ignore_ascii_case("vpk")
             })
     })
 }
@@ -330,6 +338,7 @@ fn rows_for(filename: &str, hash: &str, detected: &[archive::Detected]) -> Vec<I
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
             | archive::Detected::Bank { name, .. }
+            | archive::Detected::Vpk { name, .. }
             | archive::Detected::Folder { name, .. } => IncomingRow {
                 id: mod_row_id(hash, name),
                 label: name.clone(),

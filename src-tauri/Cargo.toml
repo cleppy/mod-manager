@@ -1,6 +1,6 @@
 [package]
 name = "mod-manager"
-version = "0.1.1"
+version = "0.1.2"
 description = "Mod Manager desktop application"
 authors = ["cleppy"]
 edition = "2024"

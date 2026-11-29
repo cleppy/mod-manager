@@ -1408,6 +1408,12 @@ button:disabled {
   color: var(--accent-bright);
 }
 
+.kind-chip.is-vpk {
+  border-color: rgba(56, 189, 248, 0.36);
+  background: rgba(56, 189, 248, 0.11);
+  color: #7dd3fc;
+}
+
 .warn-dot {
   flex: 0 0 auto;
   padding: 1px 7px;

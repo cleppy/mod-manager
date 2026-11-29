@@ -163,6 +163,14 @@
                 <button type="button" id="migrate-ron-paks" class="primary">Move to ~mods</button>
               </div>
 
+              <div id="deadlock-patch-banner" class="band band-warn" hidden>
+                <div class="band-body">
+                  <strong id="deadlock-patch-title">Deadlock gameinfo.gi is not patched</strong>
+                  <p id="deadlock-patch-text">Patch game/citadel/gameinfo.gi so Source 2 loads VPK mods from citadel/addons.</p>
+                </div>
+                <button type="button" id="deadlock-enable-patch" class="primary">Patch gameinfo.gi</button>
+              </div>
+
               <div id="mods-need-folder" class="empty-state onboarding-card" hidden>
                 <span class="empty-mark" aria-hidden="true">⌖</span>
                 <div class="empty-copy">
@@ -234,7 +242,7 @@
               <p id="incoming-unset" class="quiet" hidden>No downloads folder set.</p>
               <div id="incoming-empty" class="incoming-placeholder" hidden>
                 <p>Queue is clear</p>
-                <span>New `.zip` or `.7z` archives in Downloads appear here automatically.</span>
+                <span>New `.zip`, `.7z`, `.pak`, or `.vpk` files in Downloads appear here automatically.</span>
               </div>
               <p id="incoming-fault" class="fault" role="alert"></p>
               <ul id="incoming-rows" class="manifest"></ul>
@@ -323,6 +331,7 @@
                 <label class="field-label" for="add-game-id">Preset</label>
                 <select id="add-game-id">
                   <option value="ready_or_not">Ready or Not (Unreal .pak)</option>
+                  <option value="deadlock">Deadlock (Source 2 .vpk + gameinfo.gi)</option>
                   <option value="darktide">Warhammer 40,000: Darktide (Lua + Load Order)</option>
                 </select>
                 <label class="field-label" for="add-game-path">Game folder</label>
@@ -447,8 +456,8 @@
 
           <div id="patch-settings-block" class="setting-card patch-card">
             <div>
-              <h3>Darktide Bundle Mod Patch</h3>
-              <p class="quiet">Restore unpatched Darktide bundle files if verifying integrity or troubleshooting.</p>
+              <h3 id="patch-settings-title">Darktide Bundle Mod Patch</h3>
+              <p id="patch-settings-copy" class="quiet">Restore unpatched Darktide bundle files if verifying integrity or troubleshooting.</p>
               <p id="disable-fault" class="fault" role="alert"></p>
             </div>
             <div class="row-actions">

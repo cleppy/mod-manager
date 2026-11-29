@@ -17,6 +17,11 @@ pub enum Detected {
         name: String,
         path: String,
     },
+    Vpk {
+        name: String,
+        path: String,
+        chunks: Vec<String>,
+    },
     Folder {
         name: String,
         root: String,
@@ -38,7 +43,116 @@ pub fn classify_for_format_with_options(
     match format {
         ModFormat::DarktideLua => classify(entries),
         ModFormat::UnrealPak => classify_paks(entries, allow_fmod_banks),
+        ModFormat::Source2Vpk => classify_vpks(entries),
         ModFormat::FolderMods => classify_folders(entries),
+    }
+}
+
+fn is_vpk_chunk_stem(stem: &str) -> Option<&str> {
+    let (prefix, tail) = stem.rsplit_once('_')?;
+    if tail.len() == 3 && tail.bytes().all(|b| b.is_ascii_digit()) && !prefix.is_empty() {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn is_generic_pak_slot_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("pak") else {
+        return false;
+    };
+    let rest = rest.strip_suffix("_dir").unwrap_or(rest);
+    rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn classify_vpks(entries: &[String]) -> Vec<Detected> {
+    let normalized: Vec<String> = entries
+        .iter()
+        .filter(|e| !is_zip_slip(e))
+        .map(|entry| normalize(entry))
+        .collect();
+
+    let all_vpks: Vec<(String, String, String)> = normalized
+        .iter()
+        .filter_map(|path| {
+            let (dir, stem, ext) = split_dir_stem_ext(path)?;
+            if !ext.eq_ignore_ascii_case("vpk") {
+                return None;
+            }
+            Some((dir.to_string(), stem.to_string(), path.clone()))
+        })
+        .collect();
+
+    // Primary VPKs are either *_dir.vpk or single-file .vpk (excluding numbered _000/_001 chunks).
+    let primaries: Vec<(String, String, String)> = all_vpks
+        .iter()
+        .filter(|(_, stem, _)| is_vpk_chunk_stem(stem).is_none())
+        .cloned()
+        .collect();
+
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for (dir, stem, path) in &primaries {
+        let base_prefix = stem
+            .strip_suffix("_dir")
+            .or_else(|| stem.strip_suffix("_DIR"))
+            .unwrap_or(stem);
+
+        let mut chunks: Vec<(u32, String)> = all_vpks
+            .iter()
+            .filter_map(|(c_dir, c_stem, c_path)| {
+                if !c_dir.eq_ignore_ascii_case(dir) {
+                    return None;
+                }
+                let prefix = is_vpk_chunk_stem(c_stem)?;
+                if !prefix.eq_ignore_ascii_case(base_prefix) {
+                    return None;
+                }
+                let num = c_stem.rsplit_once('_')?.1.parse::<u32>().ok()?;
+                Some((num, c_path.clone()))
+            })
+            .collect();
+        chunks.sort_by_key(|(num, _)| *num);
+        let chunk_paths: Vec<String> = chunks.into_iter().map(|(_, p)| p).collect();
+
+        // If the filename is a generic pak01_dir.vpk inside a descriptive folder, use the folder name!
+        let preferred_raw = if is_generic_pak_slot_stem(stem) && !dir.is_empty() {
+            let parent = dir.rsplit('/').next().unwrap_or(dir);
+            if !parent.eq_ignore_ascii_case("addons") && !parent.eq_ignore_ascii_case("citadel") {
+                parent
+            } else {
+                base_prefix
+            }
+        } else {
+            base_prefix
+        };
+        let mut name = safe_entry_name(preferred_raw);
+        if name.is_empty() {
+            continue;
+        }
+        if seen.iter().any(|s: &String| s.eq_ignore_ascii_case(&name)) {
+            let mut idx = 2;
+            while seen
+                .iter()
+                .any(|s: &String| s.eq_ignore_ascii_case(&format!("{name}_{idx}")))
+            {
+                idx += 1;
+            }
+            name = format!("{name}_{idx}");
+        }
+        seen.push(name.clone());
+        out.push(Detected::Vpk {
+            name,
+            path: path.clone(),
+            chunks: chunk_paths,
+        });
+    }
+
+    if out.is_empty() {
+        vec![Detected::Unknown]
+    } else {
+        out
     }
 }
 

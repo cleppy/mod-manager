@@ -1,4 +1,5 @@
 mod archive;
+mod deadlock;
 mod games;
 mod incoming;
 mod install;
@@ -386,6 +387,9 @@ fn upsert_game(
         return Err(
             "Choose the Ready or Not folder that contains ReadyOrNot\\Content\\Paks.".into(),
         );
+    }
+    if game_id == games::DEADLOCK && !games::deadlock_citadel_dir(&path).is_dir() {
+        return Err("Choose the Deadlock folder that contains game\\citadel.".into());
     }
     if let Some(existing) = settings.games.iter_mut().find(|game| game.id == game_id) {
         existing.path = path.clone();
@@ -808,8 +812,20 @@ fn run_patcher(spawn: &PatchSpawn) -> Result<(), String> {
 fn apply_patch(app: &tauri::AppHandle, enable: bool) -> Result<(), String> {
     let game_dir = require_stopped(app)?;
     let settings = load_settings(app)?;
-    if active_game_id(&settings) != games::DARKTIDE {
-        return Err("The mod patch is only available for Darktide.".into());
+    let game_id = active_game_id(&settings);
+    if game_id == games::DEADLOCK {
+        let state = deadlock::patch_state(&game_dir);
+        if !patch_action(false, state, enable)? {
+            return Ok(());
+        }
+        return if enable {
+            deadlock::enable_patch(&game_dir)
+        } else {
+            deadlock::disable_patch(&game_dir)
+        };
+    }
+    if game_id != games::DARKTIDE {
+        return Err("The mod patch is only available for Darktide and Deadlock.".into());
     }
     let state = read_patch_state(&game_dir);
     if !patch_action(false, state, enable)? {
@@ -832,8 +848,40 @@ fn list_mod_rows(game_dir: &Path, saved: &settings::Settings) -> Vec<ModRow> {
     match adapter.format {
         games::ModFormat::UnrealPak => list_pak_mod_rows(game_dir, &adapter, saved),
         games::ModFormat::FolderMods => list_folder_mod_rows(game_dir, &adapter, saved),
+        games::ModFormat::Source2Vpk => list_deadlock_mod_rows(game_dir, &adapter, saved),
         games::ModFormat::DarktideLua => list_darktide_mod_rows(game_dir, saved),
     }
+}
+
+fn list_deadlock_mod_rows(
+    game_dir: &Path,
+    adapter: &games::GameAdapter,
+    saved: &settings::Settings,
+) -> Vec<ModRow> {
+    deadlock::list_vpk_mods(game_dir)
+        .into_iter()
+        .map(|info| {
+            let record = saved.mods.iter().find(|record| {
+                record.folder == info.name
+                    && record.game.as_deref().unwrap_or(games::DARKTIDE) == adapter.id
+            });
+            let kind = match info.slot {
+                Some(slot) => format!("vpk:pak{slot:02}"),
+                None => "vpk".to_string(),
+            };
+            ModRow {
+                name: info.name,
+                enabled: info.enabled,
+                version: record.and_then(|record| record.version.clone()),
+                author: None,
+                missing: Vec::new(),
+                nexus_url: record.and_then(|record| record.nexus_mod_id).map(|id| {
+                    nexus::update_page_url_for_games(&adapter.id, id, &saved.games)
+                }),
+                kind: Some(kind),
+            }
+        })
+        .collect()
 }
 
 fn list_darktide_mod_rows(game_dir: &Path, saved: &settings::Settings) -> Vec<ModRow> {
@@ -1157,6 +1205,9 @@ fn install_archive_for_adapter(
         games::ModFormat::FolderMods => {
             return install_folder_archive(adapter, game_dir, files, &detected, only);
         }
+        games::ModFormat::Source2Vpk => {
+            return install_vpk_archive(game_dir, files, &detected, only);
+        }
         games::ModFormat::DarktideLua => {}
     }
     if detected
@@ -1411,11 +1462,54 @@ fn install_folder_archive(
     Ok(())
 }
 
+fn install_vpk_archive(
+    game_dir: &Path,
+    files: &[(&str, &[u8])],
+    detected: &[archive::Detected],
+    only: Option<&str>,
+) -> Result<(), String> {
+    let vpks: Vec<_> = detected
+        .iter()
+        .filter_map(|item| match item {
+            archive::Detected::Vpk { name, path, chunks } => Some((name, path, chunks)),
+            _ => None,
+        })
+        .filter(|(name, _, _)| only.is_none() || only == Some(name.as_str()))
+        .collect();
+    if vpks.is_empty() {
+        return Err(if only.is_some() {
+            "Could not install that mod."
+        } else {
+            "Unrecognized"
+        }
+        .into());
+    }
+    for (name, archive_path, chunks) in vpks {
+        plain_name(name)?;
+        let dir_bytes = files
+            .iter()
+            .find(|(path, _)| path.replace('\\', "/") == archive_path.as_str())
+            .map(|(_, bytes)| *bytes)
+            .ok_or_else(|| "Could not read that VPK mod.".to_string())?;
+        let mut chunk_bytes = Vec::with_capacity(chunks.len());
+        for chunk_path in chunks {
+            let bytes = files
+                .iter()
+                .find(|(path, _)| path.replace('\\', "/") == chunk_path.as_str())
+                .map(|(_, bytes)| *bytes)
+                .ok_or_else(|| "Could not read a VPK chunk.".to_string())?;
+            chunk_bytes.push(bytes);
+        }
+        deadlock::install_vpk_mod(game_dir, name, dir_bytes, &chunk_bytes)?;
+    }
+    Ok(())
+}
+
 fn read_archive(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     if path
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("pak"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pak") || ext.eq_ignore_ascii_case("vpk"))
     {
         let filename = path
             .file_name()
@@ -1999,6 +2093,7 @@ fn set_enabled(app: tauri::AppHandle, name: String, enabled: bool) -> Result<(),
             });
             std::fs::rename(from, to).map_err(|_| "Could not update that mod.".to_string())
         }
+        games::ModFormat::Source2Vpk => deadlock::set_vpk_enabled(&game_dir, &name, enabled),
         games::ModFormat::DarktideLua => {
             let mut order = read_order(&game_dir)?;
             if enabled {
@@ -2020,6 +2115,9 @@ fn reorder(app: tauri::AppHandle, names: Vec<String>) -> Result<(), String> {
         return Err(format!("{} does not use a mod load order.", adapter.title));
     }
     let game_dir = require_stopped(&app)?;
+    if adapter.format == games::ModFormat::Source2Vpk {
+        return deadlock::reorder_vpk_mods(&game_dir, &names);
+    }
     let mut order = read_order(&game_dir)?;
     load_order::reorder(&mut order, &names);
     write_order(&game_dir, &order)
@@ -2046,6 +2144,9 @@ fn remove_mod(app: tauri::AppHandle, name: String) -> Result<(), String> {
                     std::fs::remove_dir_all(path).map_err(public_error)?;
                 }
             }
+        }
+        games::ModFormat::Source2Vpk => {
+            deadlock::remove_vpk_mod(&game_dir, &name)?;
         }
         games::ModFormat::DarktideLua => {
             let mut order = read_order(&game_dir)?;
@@ -2164,7 +2265,7 @@ fn confirm_install(app: tauri::AppHandle, id: String) -> Result<(), String> {
     let mods_root = adapter.mod_root(&game_dir);
     for name in &installed {
         let version = match adapter.format {
-            games::ModFormat::UnrealPak => None,
+            games::ModFormat::UnrealPak | games::ModFormat::Source2Vpk => None,
             games::ModFormat::DarktideLua | games::ModFormat::FolderMods => {
                 read_mod_meta(&mods_root.join(name)).0
             }
@@ -2197,6 +2298,7 @@ fn installed_names(detected: &[archive::Detected], only: Option<&str>) -> Vec<St
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
             | archive::Detected::Bank { name, .. }
+            | archive::Detected::Vpk { name, .. }
             | archive::Detected::Folder { name, .. } => Some(name.clone()),
             _ => None,
         })
@@ -2298,13 +2400,19 @@ fn patch_status(app: tauri::AppHandle) -> String {
     let Ok(saved) = load_settings(&app) else {
         return "unknown".into();
     };
-    if active_game_id(&saved) != games::DARKTIDE {
+    let game_id = active_game_id(&saved);
+    if game_id != games::DARKTIDE && game_id != games::DEADLOCK {
         return "not used".into();
     }
     let Ok(game_dir) = resolve_game_dir(&saved) else {
         return "unknown".into();
     };
-    patch_word(read_patch_state(&game_dir)).to_string()
+    let state = if game_id == games::DEADLOCK {
+        deadlock::patch_state(&game_dir)
+    } else {
+        read_patch_state(&game_dir)
+    };
+    patch_word(state).to_string()
 }
 
 #[tauri::command]
@@ -2634,6 +2742,8 @@ fn extension_from_name(name: &str) -> Option<&'static str> {
         Some("zip")
     } else if ext.eq_ignore_ascii_case("pak") {
         Some("pak")
+    } else if ext.eq_ignore_ascii_case("vpk") {
+        Some("vpk")
     } else {
         None
     }
@@ -2739,6 +2849,7 @@ fn cache_download_rows(
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
             | archive::Detected::Bank { name, .. }
+            | archive::Detected::Vpk { name, .. }
             | archive::Detected::Folder { name, .. } => Some(name.as_str()),
             _ => None,
         })
@@ -2860,6 +2971,7 @@ fn incoming_label(detected: &[archive::Detected], path: &Path) -> (String, Strin
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
             | archive::Detected::Bank { name, .. }
+            | archive::Detected::Vpk { name, .. }
             | archive::Detected::Folder { name, .. } => {
                 return (name.clone(), "mod".into(), true);
             }
@@ -3137,6 +3249,7 @@ fn import_pack(app: tauri::AppHandle, path: String) -> Result<(), String> {
             archive::Detected::Mod { name, .. }
             | archive::Detected::Pak { name, .. }
             | archive::Detected::Bank { name, .. }
+            | archive::Detected::Vpk { name, .. }
             | archive::Detected::Folder { name, .. } => Some(name.clone()),
             _ => None,
         })
@@ -3223,7 +3336,10 @@ fn persist_installed_versions(app: &tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     };
     let adapter = active_adapter(&saved);
-    if adapter.format == games::ModFormat::UnrealPak {
+    if matches!(
+        adapter.format,
+        games::ModFormat::UnrealPak | games::ModFormat::Source2Vpk
+    ) {
         return Ok(());
     }
     let mods_root = adapter.mod_root(&game_dir);
@@ -4100,6 +4216,98 @@ mod tests {
         assert_eq!(
             choose_downloads_dir(Some(&saved), Some(&fallback)).unwrap(),
             saved
+        );
+    }
+
+    #[test]
+    fn deadlock_vpk_install_list_and_pack_round_trip() {
+        let game = tempfile::tempdir().unwrap();
+        let citadel = game.path().join("game").join("citadel");
+        std::fs::create_dir_all(&citadel).unwrap();
+
+        let mut saved = empty_settings();
+        upsert_game(&mut saved, games::DEADLOCK, game.path().to_path_buf()).unwrap();
+        assert_eq!(saved.active_game.as_deref(), Some(games::DEADLOCK));
+
+        let adapter = active_adapter(&saved);
+        assert_eq!(adapter.format, games::ModFormat::Source2Vpk);
+
+        install_archive_for_adapter(
+            &adapter,
+            game.path(),
+            &[
+                ("HazeSkin/pak01_dir.vpk", b"haze-dir"),
+                ("HazeSkin/pak01_000.vpk", b"haze-chunk0"),
+                ("CustomCrosshair.vpk", b"crosshair-dir"),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+
+        let rows = list_mod_rows(game.path(), &saved);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "HazeSkin");
+        assert_eq!(rows[0].kind.as_deref(), Some("vpk:pak01"));
+        assert_eq!(rows[1].name, "CustomCrosshair");
+        assert_eq!(rows[1].kind.as_deref(), Some("vpk:pak02"));
+
+        deadlock::reorder_vpk_mods(
+            game.path(),
+            &["CustomCrosshair".to_string(), "HazeSkin".to_string()],
+        )
+        .unwrap();
+        let reordered = list_mod_rows(game.path(), &saved);
+        assert_eq!(reordered[0].name, "CustomCrosshair");
+        assert_eq!(reordered[0].kind.as_deref(), Some("vpk:pak01"));
+        assert_eq!(reordered[1].name, "HazeSkin");
+        assert_eq!(reordered[1].kind.as_deref(), Some("vpk:pak02"));
+
+        let pack_dir = tempfile::tempdir().unwrap();
+        let pack_zip = pack_dir.path().join("deadlock-pack.zip");
+        pack::write_pack_for_adapter(
+            game.path(),
+            &adapter,
+            &pack_zip,
+            &["HazeSkin".to_string()],
+        )
+        .unwrap();
+
+        let target_game = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(target_game.path().join("game").join("citadel")).unwrap();
+        let owned = read_archive(&pack_zip).unwrap();
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        install_archive_for_adapter(&adapter, target_game.path(), &refs, false, None).unwrap();
+
+        let target_rows = list_mod_rows(target_game.path(), &saved);
+        assert_eq!(target_rows.len(), 1);
+        assert_eq!(target_rows[0].name, "HazeSkin");
+        assert_eq!(
+            std::fs::read(
+                target_game
+                    .path()
+                    .join("game")
+                    .join("citadel")
+                    .join("addons")
+                    .join("pak01_dir.vpk")
+            )
+            .unwrap(),
+            b"haze-dir"
+        );
+        assert_eq!(
+            std::fs::read(
+                target_game
+                    .path()
+                    .join("game")
+                    .join("citadel")
+                    .join("addons")
+                    .join("pak01_000.vpk")
+            )
+            .unwrap(),
+            b"haze-chunk0"
         );
     }
 }

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DARKTIDE: &str = "darktide";
 pub const READY_OR_NOT: &str = "ready_or_not";
+pub const DEADLOCK: &str = "deadlock";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -11,6 +12,7 @@ pub enum ModFormat {
     #[default]
     DarktideLua,
     UnrealPak,
+    Source2Vpk,
     FolderMods,
 }
 
@@ -90,6 +92,18 @@ pub fn builtin_adapter(id: &str) -> Option<GameAdapter> {
             supports_load_order: false,
             supports_patch: false,
         }),
+        DEADLOCK => Some(GameAdapter {
+            id: DEADLOCK.to_string(),
+            title: "Deadlock".to_string(),
+            format: ModFormat::Source2Vpk,
+            mods_dir: "game/citadel/addons".to_string(),
+            steam_app_id: Some(1_422_450),
+            steam_dir_name: Some("Deadlock".to_string()),
+            nexus_domain: Some("deadlock".to_string()),
+            executable: Some("deadlock.exe".to_string()),
+            supports_load_order: true,
+            supports_patch: true,
+        }),
         _ => None,
     }
 }
@@ -103,8 +117,10 @@ pub fn resolve_adapter(id: &str, games: &[GameProfile]) -> Option<GameAdapter> {
             }
             if let Some(fmt) = p.format {
                 base.format = fmt;
-                base.supports_load_order = fmt == ModFormat::DarktideLua;
-                base.supports_patch = fmt == ModFormat::DarktideLua && id == DARKTIDE;
+                base.supports_load_order =
+                    matches!(fmt, ModFormat::DarktideLua | ModFormat::Source2Vpk);
+                base.supports_patch = (fmt == ModFormat::DarktideLua && id == DARKTIDE)
+                    || (fmt == ModFormat::Source2Vpk && id == DEADLOCK);
             }
             if let Some(dir) = p.mods_dir.as_deref().filter(|s| !s.trim().is_empty()) {
                 base.mods_dir = dir.to_string();
@@ -133,6 +149,7 @@ pub fn resolve_adapter(id: &str, games: &[GameProfile]) -> Option<GameAdapter> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| match format {
             ModFormat::UnrealPak => "Content/Paks/~mods".to_string(),
+            ModFormat::Source2Vpk => "game/citadel/addons".to_string(),
             ModFormat::DarktideLua | ModFormat::FolderMods => "mods".to_string(),
         });
     Some(GameAdapter {
@@ -144,8 +161,8 @@ pub fn resolve_adapter(id: &str, games: &[GameProfile]) -> Option<GameAdapter> {
         steam_dir_name: p.steam_dir_name.clone(),
         nexus_domain: p.nexus_domain.clone(),
         executable: p.executable.clone(),
-        supports_load_order: format == ModFormat::DarktideLua,
-        supports_patch: false,
+        supports_load_order: matches!(format, ModFormat::DarktideLua | ModFormat::Source2Vpk),
+        supports_patch: format == ModFormat::Source2Vpk,
     })
 }
 
@@ -220,6 +237,12 @@ pub fn executables(id: &str, games: &[GameProfile]) -> Vec<String> {
                 exes.push(alt.to_string());
             }
         }
+    } else if id == DEADLOCK {
+        for alt in ["project8.exe"] {
+            if !exes.iter().any(|e| e.eq_ignore_ascii_case(alt)) {
+                exes.push(alt.to_string());
+            }
+        }
     }
     exes
 }
@@ -229,7 +252,7 @@ pub fn nexus_domain(id: &str, games: &[GameProfile]) -> Option<String> {
 }
 
 pub fn from_nexus_domain(domain: &str, games: &[GameProfile]) -> Option<String> {
-    for builtin in [DARKTIDE, READY_OR_NOT] {
+    for builtin in [DARKTIDE, READY_OR_NOT, DEADLOCK] {
         if builtin_adapter(builtin)
             .and_then(|a| a.nexus_domain)
             .is_some_and(|d| d.eq_ignore_ascii_case(domain))
@@ -272,6 +295,14 @@ pub fn ron_win64_dir(game_dir: &Path) -> PathBuf {
         .join("ReadyOrNot")
         .join("Binaries")
         .join("Win64")
+}
+
+pub fn deadlock_citadel_dir(game_dir: &Path) -> PathBuf {
+    game_dir.join("game").join("citadel")
+}
+
+pub fn deadlock_gameinfo(game_dir: &Path) -> PathBuf {
+    deadlock_citadel_dir(game_dir).join("gameinfo.gi")
 }
 
 #[cfg(test)]
